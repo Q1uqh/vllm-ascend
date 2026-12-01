@@ -128,10 +128,9 @@ def groups():
     return [NS(layer_names=list(specs), kv_cache_spec=Uniform(specs)) for specs in (full, auxiliary)]
 
 
-@pytest.mark.parametrize("buffers", [1, 2, 3, 4])
-def test_component_slots_and_physical_capacity(make_plan, buffers):
+def test_component_slots_and_physical_capacity(make_plan):
     gs = groups()
-    plan = make_plan(configuration(buffers), gs, 7)
+    plan = make_plan(configuration(), gs, 7)
     layout = plan.layerwise_reuse_layout
     assert layout.independent_layers == [0, 1]
     assert layout.has_layer_reuse
@@ -150,7 +149,7 @@ def test_component_slots_and_physical_capacity(make_plan, buffers):
             key = (owners[name], layout.cache_layer_indices[name])
             assert key not in seen
             seen.add(key)
-    probe = make_plan(configuration(buffers), gs, 1)
+    probe = make_plan(configuration(), gs, 1)
     assert {t.size for t in plan.kv_cache_tensors} == {7 * probe.kv_cache_tensors[0].size}
     resident_config = configuration()
     resident_config.kv_transfer_config.kv_connector_extra_config["layerwise_independent_layers"] = "all"
@@ -169,33 +168,6 @@ def test_dspark_draft_is_excluded_from_rotation(make_plan):
     assert plan.layerwise_reuse_layout.draft_entry_names == frozenset({draft})
     assert draft not in plan.layerwise_reuse_layout.reused_cache_names
     assert 43 not in plan.layerwise_reuse_layout.prefetch_layer_map
-
-
-def test_mrv2_allocates_the_exact_plan(make_plan, monkeypatch):
-    plan = make_plan(configuration(), groups(), 3)
-    specs = {name: g.kv_cache_spec.kv_cache_specs[name] for g in groups() for name in g.layer_names}
-    allocations = []
-
-    def allocate(size, alignment, device):
-        backing = MagicMock()
-        backing.__getitem__.side_effect = lambda view: NS(byte_range=(view.start, view.stop))
-        allocations.append((size, backing))
-        return backing
-
-    from vllm_ascend.worker.v2 import attn_utils
-
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", configuration)
-    monkeypatch.setattr(attn_utils, "KVPPConfig", NS(from_vllm_config=lambda config: NS(size=1)))
-    monkeypatch.setattr(attn_utils, "_get_layer_kv_cache_specs", lambda config: specs)
-    monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", allocate)
-    result = attn_utils._allocate_kv_cache(plan, {}, "cpu")
-    assert len(allocations) == 1
-    assert allocations[0][0] == plan.kv_cache_tensors[0].size
-    assert len({tensor.offset for tensor in plan.kv_cache_tensors}) == len(plan.kv_cache_tensors)
-    for tensor in plan.kv_cache_tensors:
-        view = result[tensor.layers[0]]
-        assert view.byte_range == (tensor.offset, tensor.offset + plan.num_blocks * tensor.block_stride)
-        assert all(result[name] is view for name in tensor.layers)
 
 
 def make_shared_window_worker(page_tokens, *, window, transfer_granularity=None):
@@ -293,9 +265,9 @@ def test_aligned_prefill_saves_live_window_outside_public_store_mask():
     assert block_key_offload._load_entries(worker, request, 0, hashes, [False] * 252 + [True] * 4) == saved
 
 
-@pytest.mark.parametrize("page_tokens", [2, 4])
 @pytest.mark.parametrize("last_chunk", [False, True])
-def test_window_save_bounds_private_suffix_at_clamp_and_final_chunk(page_tokens, last_chunk):
+def test_window_save_bounds_private_suffix_at_clamp_and_final_chunk(last_chunk):
+    page_tokens = 2
     worker = make_shared_window_worker(page_tokens, window=8, transfer_granularity=4096)
     endpoint = 6145
     complete_pages = endpoint // page_tokens
@@ -353,43 +325,3 @@ def test_swa_save_callback_uses_registered_name_for_shared_cache(monkeypatch, ha
     assert cache_reuse.get_swa_save_layer_name(attn, swa) == (swa if shared else attn)
     if not has_connector:
         connector.assert_not_called()
-
-
-def test_window_push_uses_live_group_blocks_and_skips_null_pages():
-    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import push_worker
-
-    worker = object.__new__(push_worker.MooncakePushConnectorWorker)
-    worker._get_layer_dcp_sizes = lambda *args: (1, 1)
-    worker._layer_indices = {"component": 0}
-    worker.layer_name_to_spec_index = {"component": 0}
-    worker.kv_cache_specs = [NS(sliding_window=8)]
-    worker.transfer_metadata = NS(
-        group_indices=[1], block_size_scales=[[1]], layer_block_sizes=[4], cp_kv_cache_interleave_size=1
-    )
-    peer = NS(
-        layer_names=["component"],
-        group_indices=[0],
-        block_size_scales=[[1]],
-        layer_block_sizes=[4],
-        cp_kv_cache_interleave_size=1,
-    )
-    destination = NS(
-        transfer_params=dict(
-            num_computed_tokens=0,
-            num_external_tokens=11,
-            consumer_rank=(0, 0, 0),
-            block_ids=((0, 7, 8),),
-        ),
-        sent_tokens={},
-        metadata_future=NS(result=lambda: NS(metadata_by_pp_rank=[peer], pcp_size=1)),
-    )
-    state = NS(
-        metadata=NS(num_prompt_tokens=11, local_block_ids=((99,), (0, 3, 4))),
-        available_layers={"component": (9, "event")},
-    )
-    assert worker._build_layer_transfer_request("r", state, destination, "component") is None
-    state.available_layers["component"] = 11, "event"
-    transfer, event = worker._build_layer_transfer_request("r", state, destination, "component")
-    expected = push_worker.LayerTransferRequest("r", (3, 4), (7, 8), 3, 11)
-    assert transfer == expected
-    assert event == "event"

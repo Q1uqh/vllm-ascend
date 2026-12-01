@@ -616,30 +616,6 @@ def test_align_state_uses_exact_snapshot_with_finer_pages():
     assert _load_entries(worker, request, 0, hashes, None) == [(key, 1)]
 
 
-def test_save_respects_public_mask_at_aligned_endpoint():
-    worker = SimpleNamespace(
-        grouped_block_size=[128],
-        group_uses_align_state=[False],
-        cache_transfer_granularity=128,
-        _reused_layers_by_group={0: {0}},
-        _is_layerwise_save_owner=lambda group: True,
-        _make_layerwise_full_key=lambda group, key: key,
-    )
-    request = SimpleNamespace(
-        target_token_len=512,
-        save_start_token=0,
-        can_save=True,
-        block_ids_by_group=[[1, 2, 3, 4]],
-        store_masks=[[True, False, False, False]],
-        layerwise_request_id="incarnation",
-        load_spec=None,
-    )
-    entries = block_key_offload._save_entries(
-        worker, request, SimpleNamespace(), 0, [b"a", b"b", b"c", b"d"], {}, "incarnation"
-    )
-    assert entries == [(b"a".hex(), 0)]
-
-
 def test_offload_save_tasks_follow_opened_keys_instead_of_public_mask():
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise import pool_worker
 

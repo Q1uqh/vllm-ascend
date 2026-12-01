@@ -73,6 +73,7 @@ def scheduler():
     obj.group_block_size = [16, 16]
     obj.group_unique_specs = [[Mock(spec=FullAttentionSpec, is_circular=False)] for _ in range(2)]
     obj.num_speculative_tokens = 0
+    obj._requires_current_block_tables = False
     obj._reqs_pending_recv = {}
     obj._reqs_need_send_layerwise = {}
     obj._reqs_sent_to_worker = set()
@@ -248,6 +249,22 @@ def test_producer_snapshots_new_and_cached_prefill_chunks(producer_scheduler):
     assert third.push_send_requests[request.request_id].num_scheduled_tokens == 16
     assert first.push_send_requests[request.request_id].local_block_ids == ((1,), (11,))
     assert not scheduler.build_connector_meta(step(request, None, computed=48, scheduled=1)).push_send_requests
+
+
+def test_sliding_window_push_uses_current_grouped_block_tables(producer_scheduler):
+    scheduler = producer_scheduler
+    scheduler._requires_current_block_tables = True
+    request = prefill_request()
+    allocate(scheduler, request, ([1, 2], [11, 12]))
+    output = step(request, ([3], [13]), computed=32)
+    current_blocks = ([1, 2, 3], [0, 21, 22])
+    get_block_ids = Mock(return_value=current_blocks)
+    output.kv_connector_block_state = SimpleNamespace(get_block_ids=get_block_ids)
+
+    chunk = scheduler.build_connector_meta(output).push_send_requests[request.request_id]
+
+    get_block_ids.assert_called_once_with(request.request_id)
+    assert chunk.local_block_ids == ((1, 2, 3), (0, 21, 22))
 
 
 @pytest.mark.parametrize("num_speculative_blocks", [0, 2])

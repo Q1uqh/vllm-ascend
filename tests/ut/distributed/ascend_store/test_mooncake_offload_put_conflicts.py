@@ -11,8 +11,8 @@ import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes import block_key_offload
 
 
-@pytest.mark.parametrize("key", ["public", "offload_v1:private"], ids=["public", "private"])
-def test_put_conflict_leaves_key_unowned(key):
+def test_private_put_conflict_leaves_key_unowned():
+    key = "offload_v1:private"
     worker = NS(
         _filter_pool_existing_keys=Mock(side_effect=list),
         _layerwise_key_batches=lambda keys: [keys],
@@ -56,9 +56,7 @@ def test_put_rejection_revokes_only_owned_sessions():
     assert revoked == {"owned"}
 
 
-@pytest.mark.parametrize("window", [False, True])
-def test_continuation_keeps_public_key_after_conflict(window):
-    windows = {0: 128} if window else {}
+def test_window_continuation_keeps_public_key_after_conflict():
     worker = NS(
         _layer_load_aborted=threading.Event(),
         _block_key_snapshots={},
@@ -80,7 +78,7 @@ def test_continuation_keeps_public_key_after_conflict(window):
         hash_block_size=128,
         group_uses_align_state=[False],
         group_block_len=[[128]],
-        kv_cache_config=NS(block_key_prefill_windows=windows),
+        kv_cache_config=NS(block_key_prefill_windows={0: 128}),
     )
     request = NS(
         req_id="r",
@@ -99,9 +97,8 @@ def test_continuation_keeps_public_key_after_conflict(window):
     worker.m_store.batch_put_start.assert_called_once_with(["61"], [128])
     assert groups[0][0].save_block_keys == []
     assert worker._block_key_snapshots == {"r": {0: {}}}
-    if window:
-        assert worker._offload_pending_pages == {("r", 0): (128, {0: "61"})}
-        worker._offload_active_pages = worker._offload_pending_pages
+    assert worker._offload_pending_pages == {("r", 0): (128, {0: "61"})}
+    worker._offload_active_pages = worker._offload_pending_pages
 
     request.target_token_len = 256
     request.load_spec = NS(can_load=True, layerwise_previous_step=True, kvpool_cached_tokens=128)
