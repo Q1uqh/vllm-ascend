@@ -1,38 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Host-only execution of production planning/range methods without vLLM/NPU.
+"""Regression tests for DeepSeek V4 Flash Mooncake layerwise offload."""
 
-AST loading isolates framework imports, not the method bodies under test.
-Run: python -m pytest --noconftest tests/host/test_dsv4_mooncake_offload.py
-"""
-
-from __future__ import annotations
-
-import ast
 import ctypes
-from math import lcm
-import re
+import threading
 from collections import defaultdict
-from dataclasses import dataclass, field, replace
-from pathlib import Path
+from dataclasses import dataclass
 from types import SimpleNamespace as NS
-from typing import Any, NamedTuple
 from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
-STORE = "vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/"
+import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 
-
-def definitions(path, namespace, names=None):
-    tree = ast.parse((ROOT / path).read_text())
-    tree.body = [
-        node
-        for node in tree.body
-        if isinstance(node, (ast.ClassDef, ast.FunctionDef)) and (names is None or node.name in names)
-    ]
-    exec(compile(ast.fix_missing_locations(tree), str(ROOT / path), "exec", flags=0x1000000), namespace)
+# isort: split
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise import (
+    cache_planner,
+    kv_transfer,
+    layerwise_cache_layout,
+    metadata,
+)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes import block_key_offload
+from vllm_ascend.models.deepseek_v4 import cache_reuse
 
 
 @dataclass(frozen=True)
@@ -72,80 +61,14 @@ class Cache:
 
 
 @pytest.fixture
-def ns():
-    n = dict(
-        dataclass=dataclass,
-        field=field,
-        replace=replace,
-        Any=Any,
-        re=re,
-        np=np,
-        defaultdict=defaultdict,
-        logger=MagicMock(),
-        KVCacheConfig=Cache,
-        KVCacheTensor=Tensor,
-        UniformTypeKVCacheSpecs=Uniform,
-        KVCacheSpec=Spec,
-        _NUM_SHARED_BUFFERS="layerwise_num_shared_buffers",
-        _PREFETCH_LAYERS="layerwise_prefetch_layers",
-        _INDEPENDENT_LAYERS="layerwise_independent_layers",
-        _DEFAULT_MAX_PREFETCH_LAYERS=8,
-        _INDEXER_CACHE_SUFFIX=".indexer.k_cache",
-        AttentionSpec=Spec,
-        AscendMLAAttentionSpec=Spec,
-        AscendSlidingWindowMLASpec=type("SlidingWindowSpec", (), {}),
-        MambaSpec=type("Mamba", (), {}),
-        is_prefix_cacheable=lambda spec: True,
-    )
-    definitions(
-        STORE + "layerwise/layerwise_cache_layout.py",
-        n,
-        {
-            "LayerwiseCacheLayout",
-            "NamedKVCacheSpec",
-            "LayerwiseLayerCacheSpecs",
-            "LayerwiseReuseLayout",
-            "LayerwiseCacheTopology",
-            "get_physical_layer_index",
-            "_parse_int_config",
-            "build_layerwise_cache_layout",
-            "build_layerwise_reuse_layout",
-            "_fold_main_packs",
-        },
-    )
-    n["get_layerwise_reuse_config"] = lambda config: config.kv_connector_extra_config if config else None
-    planning = dict(n)
-    planning.update(lcm=lcm, round_up=lambda size, alignment: (size + alignment - 1) // alignment * alignment)
-    planning["cache_view_alignment"] = lambda spec: 1
-    definitions(STORE + "layerwise/layerwise_cache_layout.py", planning, {"get_layerwise_kv_cache_specs"})
-    definitions(
-        STORE + "layerwise/layerwise_cache_layout.py", planning, {"LayerwiseCacheConfig", "LayerwiseReuseLayout", "get_cache_views"}
-    )
-    definitions(STORE + "layerwise/cache_planner.py", planning, {"LayerwiseCachePlanner"})
-    planning["cache_view_alignment"] = lambda spec: 1
-    n["LayerwiseCachePlanner"] = planning["LayerwiseCachePlanner"]
-    planner_path = STORE + "layerwise/cache_planner.py"
-    model_path = "vllm_ascend/models/deepseek_v4/cache_reuse.py"
-    definitions(model_path, n, {"is_deepseek_v4_cache", "validate_dsv4_transfer_speculation"})
-    from types import MappingProxyType
+def make_plan(monkeypatch):
+    monkeypatch.setattr(cache_planner, "resolve_obj_by_qualname", lambda _: {Spec: True})
+    monkeypatch.setattr(layerwise_cache_layout, "UniformTypeKVCacheSpecs", Uniform)
+    monkeypatch.setattr(cache_reuse, "UniformTypeKVCacheSpecs", Uniform)
+    monkeypatch.setattr(layerwise_cache_layout, "get_dtype_size", lambda dtype: 2)
+    monkeypatch.setattr(cache_planner, "round_up", lambda size, alignment: -(-size // alignment) * alignment)
 
-    n["MappingProxyType"] = MappingProxyType
-    n["SpecReuseRules"] = dict
-    for path, name in ((planner_path, "SPEC_REUSE_RULES"), (model_path, "DEEPSEEK_V4_SPEC_REUSE_RULES")):
-        tree = ast.parse((ROOT / path).read_text())
-        tree.body = [
-            node for node in tree.body if isinstance(node, (ast.Assign, ast.AnnAssign))
-            and any(
-                isinstance(target, ast.Name) and target.id == name
-                for target in (node.targets if isinstance(node, ast.Assign) else [node.target])
-            )
-        ]
-        exec(compile(tree, str(ROOT / path), "exec"), n)
-    n["resolve_obj_by_qualname"] = lambda path: n[path.rsplit(".", 1)[-1]]
-    n["get_layerwise_offload_config"] = n["get_layerwise_reuse_config"]
-    definitions(planner_path, n, {"get_spec_reuse_rules", "plan_layerwise_cache_reuse"})
-
-    def make_plan(config, groups, num_blocks):
+    def build(config, groups, num_blocks):
         # Exercise grouped descriptors with nonzero offsets and layer strides.
         buckets = []
         for group in groups:
@@ -161,33 +84,31 @@ def ns():
             tensors.append(Tensor(backing_size, names, offset, layer_stride, stride))
             offset += layer_stride * len(names)
         native = Cache(num_blocks, tensors, groups)
-        layout = n["plan_layerwise_cache_reuse"](native, config)
+        layout = cache_planner.plan_layerwise_cache_reuse(native, config)
         native.layerwise_reuse_layout = layout
         if layout is not None:
             native.kv_cache_tensors = list(layout.kv_cache_tensors)
+            native.kv_transfer_config = NS(kv_connector_extra_config={"_layerwise_reuse_layout": layout})
         return native
 
-    n["make_plan"] = make_plan
-    definitions(STORE + "layerwise/metadata.py", n, {"SharedBlockData", "LayerRangeReqMeta", "get_partial_block_index"})
-    definitions(STORE + "layerwise/kv_transfer.py", n, {"LayerBatchBuilder"})
-    n["NamedTuple"] = NamedTuple
-    definitions(
-        STORE + "layerwise/planes/block_key_offload.py",
-        n,
-        {"BlockKeySnapshot", "_make_snapshot", "_load_entries", "_save_entries", "_continuation_window_start"},
-    )
-    n["selected"] = lambda mask, index: mask is None or (index < len(mask) and mask[index])
-    n["KV_CACHE_BUFFER_ALIGNMENT"] = 2 * 1024 * 1024
-    n["block_hash_to_str"] = lambda value: value.hex()
-    return n
+    return build
 
 
 def configuration(buffers=2):
     return NS(
         kv_transfer_config=NS(
-            kv_connector_extra_config=dict(layerwise_num_shared_buffers=buffers, layerwise_independent_layers=[0, 1])
+            kv_connector="AscendStoreConnector",
+            kv_role="kv_producer",
+            kv_connector_extra_config=dict(
+                use_layerwise=True, layerwise_num_shared_buffers=buffers, layerwise_independent_layers=[0, 1]
+            ),
         ),
-        model_config=NS(hf_text_config=NS(model_type="deepseek_v4"), get_num_layers=lambda parallel: 43, get_total_num_hidden_layers=lambda: 43, enforce_eager=True),
+        model_config=NS(
+            hf_text_config=NS(model_type="deepseek_v4"),
+            get_num_layers=lambda parallel: 43,
+            get_total_num_hidden_layers=lambda: 43,
+            enforce_eager=True,
+        ),
         parallel_config=NS(pipeline_parallel_size=1, prefill_context_parallel_size=1, decode_context_parallel_size=1),
         cache_config=NS(prefix_cache_retention_interval=None, num_gpu_blocks_override=None),
         scheduler_config=NS(async_scheduling=False),
@@ -213,9 +134,9 @@ def groups():
 
 
 @pytest.mark.parametrize("buffers", [1, 2, 3, 4])
-def test_component_slots_and_physical_capacity(ns, buffers):
+def test_component_slots_and_physical_capacity(make_plan, buffers):
     gs = groups()
-    plan = ns["make_plan"](configuration(buffers), gs, 7)
+    plan = make_plan(configuration(buffers), gs, 7)
     layout = plan.layerwise_reuse_layout
     assert layout.independent_layers == [0, 1]
     assert layout.has_layer_reuse
@@ -234,36 +155,36 @@ def test_component_slots_and_physical_capacity(ns, buffers):
             key = (owners[name], layout.cache_layer_indices[name])
             assert key not in seen
             seen.add(key)
-    probe = ns["make_plan"](configuration(buffers), gs, 1)
+    probe = make_plan(configuration(buffers), gs, 1)
     assert {t.size for t in plan.kv_cache_tensors} == {7 * probe.kv_cache_tensors[0].size}
     resident_config = configuration()
     resident_config.kv_transfer_config.kv_connector_extra_config["layerwise_independent_layers"] = "all"
-    resident = ns["make_plan"](resident_config, gs, 1)
+    resident = make_plan(resident_config, gs, 1)
     assert probe.kv_cache_tensors[0].size < resident.kv_cache_tensors[0].size
 
 
-def test_dspark_draft_is_excluded_from_rotation(ns):
+def test_dspark_draft_is_excluded_from_rotation(make_plan):
     config = configuration()
     config.speculative_config = NS(method="dspark")
     cache_groups = groups()
     draft = "model.layers.43.self_attn"
     cache_groups[0].layer_names.append(draft)
     cache_groups[0].kv_cache_spec.kv_cache_specs[draft] = Spec()
-    plan = ns["make_plan"](config, cache_groups, 7)
+    plan = make_plan(config, cache_groups, 7)
     assert plan.layerwise_reuse_layout.draft_entry_names == frozenset({draft})
     assert draft not in plan.layerwise_reuse_layout.reused_cache_names
     assert 43 not in plan.layerwise_reuse_layout.prefetch_layer_map
 
 
-def test_all_resident_control(ns):
+def test_all_resident_control(make_plan):
     config = configuration()
     config.kv_transfer_config.kv_connector_extra_config["layerwise_independent_layers"] = "all"
-    plan = ns["make_plan"](config, groups(), 1)
+    plan = make_plan(config, groups(), 1)
     assert plan.layerwise_reuse_layout is None
     assert any(len(t.layers) > 1 for t in plan.kv_cache_tensors)
 
 
-def test_mixed_batch_restores_only_shared_bytes_for_continuation(ns):
+def test_mixed_batch_restores_only_shared_bytes_for_continuation():
     # Indexer and main occupy disjoint entries of one logical remote object.
     indexer = np.full((4, 4), 11, dtype=np.uint8)
     main = np.full((4, 8), 22, dtype=np.uint8)
@@ -273,9 +194,9 @@ def test_mixed_batch_restores_only_shared_bytes_for_continuation(ns):
         group_kv_caches_base_addr={0: [indexer.ctypes.data, main.ctypes.data]},
         group_layer_cache_entry_offsets={0: [0, 2]},
     )
-    builder = ns["LayerBatchBuilder"](db, 12, 1)
+    builder = kv_transfer.LayerBatchBuilder(db, 12, 1)
     builder.shared_cache_entries = [False, True]
-    shared = ns["SharedBlockData"](
+    shared = metadata.SharedBlockData(
         np.array([1, 2]),
         None,
         ["continued", "external"],
@@ -294,7 +215,7 @@ def test_mixed_batch_restores_only_shared_bytes_for_continuation(ns):
     assert (main[1:3] == 33).all()
 
 
-def test_tail_snapshot_uses_raw_tokens_and_skips_resident_restore(ns):
+def test_tail_snapshot_uses_raw_tokens_and_skips_resident_restore():
     worker = NS(
         group_uses_align_state=[False],
         grouped_block_size=[128],
@@ -313,19 +234,21 @@ def test_tail_snapshot_uses_raw_tokens_and_skips_resident_restore(ns):
         layerwise_snapshot_end_token=131,
     )
     request = NS(req_id="request", load_spec=spec, block_ids_by_group=[[4, 8]], layerwise_request_id="generation")
-    worker._block_key_snapshots = {"request": {0: {1: ns["BlockKeySnapshot"]("0:offload_v1:generation:131:1", 131)}}}
-    entries = ns["_load_entries"](worker, request, 0, [b"hash"], None)
+    worker._block_key_snapshots = {
+        "request": {0: {1: block_key_offload.BlockKeySnapshot("0:offload_v1:generation:131:1", 131)}}
+    }
+    entries = block_key_offload._load_entries(worker, request, 0, [b"hash"], None)
     assert entries == [("0:68617368", 0), ("0:offload_v1:generation:131:1", 1)]
     worker._reused_layers_by_group = {}
-    assert ns["_load_entries"](worker, request, 0, [b"hash"], None) == []
+    assert block_key_offload._load_entries(worker, request, 0, [b"hash"], None) == []
     worker._reused_layers_by_group = {0: {0}}
     spec.layerwise_previous_step = False
     worker._layerwise_load_snapshot_start = lambda *args: None
     with pytest.raises(ValueError, match="exact snapshot"):
-        ns["_load_entries"](worker, request, 0, [b"hash"], None)
+        block_key_offload._load_entries(worker, request, 0, [b"hash"], None)
 
 
-def test_glm_main_pack_planner_retains_group_predecessors(ns):
+def test_glm_main_pack_planner_retains_group_predecessors(make_plan):
     names = [f"model.layers.{layer}.attn" for layer in range(6)]
     components = {name: Spec(tokens_per_state=1) for name in names}
     groups = [
@@ -334,12 +257,12 @@ def test_glm_main_pack_planner_retains_group_predecessors(ns):
     ]
     config = configuration(1)
     config.kv_transfer_config.kv_connector_extra_config["layerwise_independent_layers"] = []
-    plan = ns["make_plan"](config, groups, 1)
+    plan = make_plan(config, groups, 1)
     assert plan.layerwise_reuse_layout.prefetch_layer_map == {2: (0,), 4: (2,), 3: (1,), 5: (3,)}
 
 
-def test_mrv2_allocates_the_exact_plan(ns):
-    plan = ns["make_plan"](configuration(), groups(), 3)
+def test_mrv2_allocates_the_exact_plan(make_plan, monkeypatch):
+    plan = make_plan(configuration(), groups(), 3)
     specs = {name: g.kv_cache_spec.kv_cache_specs[name] for g in groups() for name in g.layer_names}
     allocations = []
 
@@ -349,23 +272,13 @@ def test_mrv2_allocates_the_exact_plan(ns):
         allocations.append((size, backing))
         return backing
 
-    ns.update(
-        get_current_vllm_config=lambda: configuration(),
-        KVPPConfig=NS(from_vllm_config=lambda c: NS(size=1)),
-        _is_dsv4_model=lambda c: True,
-        _get_layer_kv_cache_specs=lambda c: specs,
-        get_layerwise_reuse_layout=lambda c: c.layerwise_reuse_layout,
-        enable_sfa=lambda c: True,
-        is_deepseek_v41_cache=lambda s: False,
-        _allocate_int8_cache_tensor=allocate,
-        get_kv_cache_tensor_layers=lambda t: t.layers,
-    )
-    ns["cache_view_alignment"] = lambda spec: 1
-    definitions(
-        STORE + "layerwise/layerwise_cache_layout.py", ns, {"allocate_cache_backing", "get_cache_views"}
-    )
-    definitions("vllm_ascend/worker/v2/attn_utils.py", ns, {"_allocate_kv_cache"})
-    result = ns["_allocate_kv_cache"](plan, {}, "cpu")
+    from vllm_ascend.worker.v2 import attn_utils
+
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config", configuration)
+    monkeypatch.setattr(attn_utils, "KVPPConfig", NS(from_vllm_config=lambda config: NS(size=1)))
+    monkeypatch.setattr(attn_utils, "_get_layer_kv_cache_specs", lambda config: specs)
+    monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", allocate)
+    result = attn_utils._allocate_kv_cache(plan, {}, "cpu")
     assert len(allocations) == 1
     assert allocations[0][0] == plan.kv_cache_tensors[0].size
     assert len({tensor.offset for tensor in plan.kv_cache_tensors}) == len(plan.kv_cache_tensors)
@@ -375,7 +288,7 @@ def test_mrv2_allocates_the_exact_plan(ns):
         assert all(result[name] is view for name in tensor.layers)
 
 
-def test_missing_required_compressed_page_fails_closed(ns):
+def test_missing_required_compressed_page_fails_closed():
     worker = NS(
         group_uses_align_state=[False],
         grouped_block_size=[128],
@@ -389,13 +302,15 @@ def test_missing_required_compressed_page_fails_closed(ns):
         load_spec=NS(
             can_load=True, layerwise_previous_step=True, kvpool_cached_tokens=128, kvpool_store_skip_tokens=None
         ),
-        req_id="request", layerwise_request_id="incarnation", block_ids_by_group=[[0]],
+        req_id="request",
+        layerwise_request_id="incarnation",
+        block_ids_by_group=[[0]],
     )
     with pytest.raises(ValueError, match="null block"):
-        ns["_load_entries"](worker, request, 0, [b"hash"], None)
+        block_key_offload._load_entries(worker, request, 0, [b"hash"], None)
 
 
-def test_align_state_uses_exact_snapshot_with_finer_pages(ns):
+def test_align_state_uses_exact_snapshot_with_finer_pages():
     worker = NS(
         grouped_block_size=[32],
         group_uses_align_state=[True],
@@ -406,19 +321,26 @@ def test_align_state_uses_exact_snapshot_with_finer_pages(ns):
         vllm_config=NS(speculative_config=None),
     )
     request = NS(
-        req_id="request", layerwise_request_id="incarnation",
-        target_token_len=64, save_start_token=0, can_save=True,
-        block_ids_by_group=[[1, 2]], store_masks=None, load_spec=None,
+        req_id="request",
+        layerwise_request_id="incarnation",
+        target_token_len=64,
+        save_start_token=0,
+        can_save=True,
+        block_ids_by_group=[[1, 2]],
+        store_masks=None,
+        load_spec=None,
     )
     snapshots = {}
     hashes = [b"a", b"b"]
     key = "offload_v1:incarnation:64:1"
-    assert ns["_save_entries"](worker, request, NS(), 0, hashes, snapshots, "incarnation") == [
-        ("61", 0), ("62", 1), (key, None),
+    assert block_key_offload._save_entries(worker, request, NS(), 0, hashes, snapshots, "incarnation") == [
+        ("61", 0),
+        ("62", 1),
+        (key, None),
     ]
     worker._block_key_snapshots = {"request": {0: snapshots}}
     request.load_spec = NS(can_load=True, layerwise_previous_step=True, kvpool_cached_tokens=64)
-    assert ns["_load_entries"](worker, request, 0, hashes, None) == [(key, 1)]
+    assert block_key_offload._load_entries(worker, request, 0, hashes, None) == [(key, 1)]
 
 
 def make_shared_window_worker(page_tokens, *, window=None, transfer_granularity=None):
@@ -434,7 +356,7 @@ def make_shared_window_worker(page_tokens, *, window=None, transfer_granularity=
     )
 
 
-def test_dsv4_window_continuation_restores_live_pages_only(ns):
+def test_dsv4_window_continuation_restores_live_pages_only():
     worker = make_shared_window_worker(128, window=256)
     request = NS(
         load_spec=NS(
@@ -444,17 +366,17 @@ def test_dsv4_window_continuation_restores_live_pages_only(ns):
         layerwise_request_id="incarnation",
         block_ids_by_group=[[0, 7]],
     )
-    entries = ns["_load_entries"](worker, request, 0, [b"evicted", b"live"], [True, False])
+    entries = block_key_offload._load_entries(worker, request, 0, [b"evicted", b"live"], [True, False])
     assert entries == []
     worker._offload_active_pages = {("request", 0): (256, {1: "committed-private-page"})}
-    assert ns["_load_entries"](worker, request, 0, [], None) == [("committed-private-page", 1)]
+    assert block_key_offload._load_entries(worker, request, 0, [], None) == [("committed-private-page", 1)]
     worker._offload_active_pages[("request", 0)] = (128, {1: "stale"})
     with pytest.raises(ValueError, match="no committed version"):
-        ns["_load_entries"](worker, request, 0, [], None)
+        block_key_offload._load_entries(worker, request, 0, [], None)
 
 
-def test_mtp_prefill_uses_same_window_for_save_and_continuation(ns):
-    window_start = ns["_continuation_window_start"]
+def test_mtp_prefill_uses_same_window_for_save_and_continuation():
+    window_start = block_key_offload._continuation_window_start
     worker = NS(kv_cache_config=NS(block_key_prefill_windows={4: 8}))
     saved = NS(target_token_len=114688, num_prompt_tokens=118046)
     resumed = NS(target_token_len=118046, num_prompt_tokens=118046)
@@ -465,38 +387,46 @@ def test_mtp_prefill_uses_same_window_for_save_and_continuation(ns):
     assert window_start(worker, 4, 114688, 2, resumed) is None
 
 
-def test_window_save_respects_public_mask_at_aligned_endpoint(ns):
+def test_window_save_respects_public_mask_at_aligned_endpoint():
     worker = make_shared_window_worker(128)
     request = NS(
-        target_token_len=512, save_start_token=0, can_save=True,
-        block_ids_by_group=[[1, 2, 3, 4]], store_masks=[[True, False, False, False]],
-        layerwise_request_id="incarnation", load_spec=None,
+        target_token_len=512,
+        save_start_token=0,
+        can_save=True,
+        block_ids_by_group=[[1, 2, 3, 4]],
+        store_masks=[[True, False, False, False]],
+        layerwise_request_id="incarnation",
+        load_spec=None,
     )
-    entries = ns["_save_entries"](worker, request, NS(), 0, [b"a", b"b", b"c", b"d"], {}, "incarnation")
+    entries = block_key_offload._save_entries(worker, request, NS(), 0, [b"a", b"b", b"c", b"d"], {}, "incarnation")
     assert entries == [(b"a".hex(), 0)]
 
 
-def test_untrimmed_shared_window_skips_masked_public_page(ns):
+def test_untrimmed_shared_window_skips_masked_public_page():
     worker = make_shared_window_worker(128, window=256)
     request = NS(
-        req_id="request", layerwise_request_id="incarnation",
-        target_token_len=384, save_start_token=0, can_save=True,
-        block_ids_by_group=[[1, 0, 3]], store_masks=[[False, False, True]],
+        req_id="request",
+        layerwise_request_id="incarnation",
+        target_token_len=384,
+        save_start_token=0,
+        can_save=True,
+        block_ids_by_group=[[1, 0, 3]],
+        store_masks=[[False, False, True]],
         load_spec=NS(
-            can_load=True, layerwise_previous_step=True,
-            kvpool_cached_tokens=384, kvpool_store_skip_tokens=None,
+            can_load=True,
+            layerwise_previous_step=True,
+            kvpool_cached_tokens=384,
+            kvpool_store_skip_tokens=None,
         ),
     )
     hashes = [b"a", b"b", b"c"]
-    saved = ns["_save_entries"](worker, request, NS(), 0, hashes, {}, "incarnation")
+    saved = block_key_offload._save_entries(worker, request, NS(), 0, hashes, {}, "incarnation")
     assert saved == [(b"c".hex(), 2)]
-    worker._offload_active_pages = {
-        ("request", 0): (384, {index: key for key, index in saved})
-    }
-    assert ns["_load_entries"](worker, request, 0, hashes, request.store_masks[0]) == saved
+    worker._offload_active_pages = {("request", 0): (384, {index: key for key, index in saved})}
+    assert block_key_offload._load_entries(worker, request, 0, hashes, request.store_masks[0]) == saved
 
 
-def test_aligned_prefill_saves_live_window_outside_public_store_mask(ns):
+def test_aligned_prefill_saves_live_window_outside_public_store_mask():
     worker = make_shared_window_worker(32, window=128, transfer_granularity=4096)
     request = NS(
         req_id="request",
@@ -512,22 +442,20 @@ def test_aligned_prefill_saves_live_window_outside_public_store_mask(ns):
     hashes = [index.to_bytes(2, "big") for index in range(256)]
     snapshots = {}
     view = NS()
-    saved = ns["_save_entries"](worker, request, view, 0, hashes, snapshots, "incarnation")
+    saved = block_key_offload._save_entries(worker, request, view, 0, hashes, snapshots, "incarnation")
     assert view.partial_block_index is None
     assert set(snapshots) == {252, 253, 254}
     assert saved == [*((snapshots[index].key, index) for index in range(252, 255)), (hashes[255].hex(), 255)]
 
-    worker._offload_active_pages = {
-        ("request", 0): (8192, {index: key for key, index in saved})
-    }
+    worker._offload_active_pages = {("request", 0): (8192, {index: key for key, index in saved})}
     request.target_token_len = 16384
     request.load_spec = NS(can_load=True, layerwise_previous_step=True, kvpool_cached_tokens=8192)
-    assert ns["_load_entries"](worker, request, 0, hashes, [False] * 252 + [True] * 4) == saved
+    assert block_key_offload._load_entries(worker, request, 0, hashes, [False] * 252 + [True] * 4) == saved
 
 
 @pytest.mark.parametrize("page_tokens", [2, 4])
 @pytest.mark.parametrize("last_chunk", [False, True])
-def test_window_save_bounds_private_suffix_at_clamp_and_final_chunk(ns, page_tokens, last_chunk):
+def test_window_save_bounds_private_suffix_at_clamp_and_final_chunk(page_tokens, last_chunk):
     worker = make_shared_window_worker(page_tokens, window=8, transfer_granularity=4096)
     endpoint = 6145
     complete_pages = endpoint // page_tokens
@@ -542,7 +470,9 @@ def test_window_save_bounds_private_suffix_at_clamp_and_final_chunk(ns, page_tok
         can_save=True,
         block_ids_by_group=[list(range(1, complete_pages + 2))],
         store_masks=[[True] * hit_pages + [False] * (complete_pages + 1 - hit_pages)],
-        load_spec=None if last_chunk else NS(
+        load_spec=None
+        if last_chunk
+        else NS(
             layerwise_previous_step=False,
             clamp_save_start=lambda start, size: max(start, 4096 // size),
         ),
@@ -550,15 +480,14 @@ def test_window_save_bounds_private_suffix_at_clamp_and_final_chunk(ns, page_tok
     hashes = [index.to_bytes(2, "big") for index in range(hit_pages + 1)]
     snapshots = {}
     view = NS()
-    saved = ns["_save_entries"](worker, request, view, 0, hashes, snapshots, "scope")
+    saved = block_key_offload._save_entries(worker, request, view, 0, hashes, snapshots, "scope")
 
     expected_public = [] if not last_chunk else [(key.hex(), index) for index, key in enumerate(hashes[:hit_pages])]
     assert view.save_key_block_offset == (0 if last_chunk else hit_pages)
     assert view.partial_block_index == complete_pages
     assert set(snapshots) == set(range(first_live_page, complete_pages + 1))
     assert saved == expected_public + [
-        (snapshots[index].key, index - view.save_key_block_offset)
-        for index in range(first_live_page, complete_pages)
+        (snapshots[index].key, index - view.save_key_block_offset) for index in range(first_live_page, complete_pages)
     ] + [(snapshots[complete_pages].key, None)]
 
     if not last_chunk:
@@ -567,46 +496,29 @@ def test_window_save_bounds_private_suffix_at_clamp_and_final_chunk(ns, page_tok
         }
         request.target_token_len = request.num_prompt_tokens
         request.load_spec = NS(can_load=True, layerwise_previous_step=True, kvpool_cached_tokens=endpoint)
-        assert ns["_load_entries"](worker, request, 0, hashes, request.store_masks[0]) == [
+        assert block_key_offload._load_entries(worker, request, 0, hashes, request.store_masks[0]) == [
             (snapshots[index].key, index) for index in range(first_live_page, complete_pages + 1)
         ]
 
 
 @pytest.mark.parametrize(("has_connector", "shared"), [(False, False), (True, False), (True, True)])
-def test_swa_save_callback_uses_registered_name_for_shared_cache(ns, has_connector, shared):
+def test_swa_save_callback_uses_registered_name_for_shared_cache(monkeypatch, has_connector, shared):
     swa = "model.layers.0.self_attn.swa_cache"
     attn = "model.layers.0.self_attn.attn"
     layout = NS(reused_cache_names={swa} if shared else set())
-    config = NS(layerwise_reuse_layout=layout)
-    ns["is_v1_kv_transfer_group"] = lambda: has_connector
-    ns["get_kv_transfer_group"] = MagicMock(return_value=NS(_kv_cache_config=config))
-    ns["get_layerwise_reuse_layout"] = lambda config: config.layerwise_reuse_layout
-    definitions("vllm_ascend/models/deepseek_v4/cache_reuse.py", ns, {"get_swa_save_layer_name"})
-    assert ns["get_swa_save_layer_name"](attn, swa) == (swa if shared else attn)
+    config = NS(kv_transfer_config=NS(kv_connector_extra_config={"_layerwise_reuse_layout": layout}))
+    connector = MagicMock(return_value=NS(_kv_cache_config=config))
+    monkeypatch.setattr(cache_reuse, "is_v1_kv_transfer_group", lambda: has_connector)
+    monkeypatch.setattr(cache_reuse, "get_kv_transfer_group", connector)
+    assert cache_reuse.get_swa_save_layer_name(attn, swa) == (swa if shared else attn)
     if not has_connector:
-        ns["get_kv_transfer_group"].assert_not_called()
+        connector.assert_not_called()
 
 
-def isolated_method(path, cls_name, method_name, ns):
-    tree = ast.parse((ROOT / path).read_text())
-    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == cls_name)
-    names = (method_name,) if isinstance(method_name, str) else method_name
-    cls.body = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in names]
-    cls.bases = []
-    cls.decorator_list = []
-    exec(compile(ast.fix_missing_locations(ast.Module(body=[cls], type_ignores=[])), path, "exec", flags=0x1000000), ns)
-    return ns[cls_name]
+def test_offload_save_tasks_follow_opened_keys_instead_of_public_mask():
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise import pool_worker
 
-
-def test_offload_save_tasks_follow_opened_keys_instead_of_public_mask(ns):
-    cls = isolated_method(
-        STORE + "layerwise/pool_worker.py", "LayerwiseKVPoolWorker", "_process_save_for_layer_batch",
-        {**ns, "get_group_block_size": lambda sizes, group: sizes[group],
-         "LayerBlockRange": lambda request, start, end, tail: NS(
-             request=request, start_block=start, end_block=end, partial_block_index=tail
-         ), "LayerTransferTask": NS},
-    )
-    worker = cls()
+    worker = object.__new__(pool_worker.LayerwiseKVPoolWorker)
     worker._is_layerwise_save_owner = lambda group: True
     worker.grouped_block_size = [128]
     worker.num_layers = 1
@@ -630,9 +542,10 @@ def test_offload_save_tasks_follow_opened_keys_instead_of_public_mask(ns):
     ("offload", "target", "is_last_chunk"),
     [(True, 1024, False), (True, 1030, True), (False, 1024, True)],
 )
-def test_layerwise_prefill_keeps_checkpoint_for_partial_tail(ns, offload, target, is_last_chunk):
-    ns["ReqMeta"] = NS(from_request_tracker=lambda *args, **kwargs: NS(**kwargs))
-    cls = isolated_method(STORE + "pool_scheduler.py", "BaseKVPoolScheduler", "_build_req_meta", ns)
+def test_layerwise_prefill_keeps_checkpoint_for_partial_tail(monkeypatch, offload, target, is_last_chunk):
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import pool_scheduler
+
+    monkeypatch.setattr(pool_scheduler, "ReqMeta", NS(from_request_tracker=lambda *args, **kwargs: NS(**kwargs)))
     scheduler = NS(
         layerwise_offload=offload,
         _get_last_chunk_tokens_num=lambda tokens: len(tokens) // 128 * 128,
@@ -644,21 +557,13 @@ def test_layerwise_prefill_keeps_checkpoint_for_partial_tail(ns, offload, target
         hash_block_size=128,
     )
     tracker = NS(prefill_end_tokens=1030, token_len=target)
-    meta = cls._build_req_meta(scheduler, tracker, [], None, [0] * 1030, False)
+    meta = pool_scheduler.BaseKVPoolScheduler._build_req_meta(scheduler, tracker, [], None, [0] * 1030, False)
     assert meta.is_last_chunk is is_last_chunk
 
 
 @pytest.mark.parametrize("fault", [None, "put", "commit"])
-def test_publication_requires_all_layer_copies_and_failures_revoke(ns, fault):
-    ns.update(
-        _emit_range_debug_event=MagicMock(),
-        _emit_commit_debug_event=MagicMock(),
-        require_aligned_batch_results=lambda operation, keys, results: results,
-    )
-    cls = isolated_method(
-        STORE + "layerwise/kv_transfer.py", "KVCacheStoreLayerSendingThread", "_handle_range_request", ns
-    )
-    sender = cls()
+def test_publication_requires_all_layer_copies_and_failures_revoke(fault):
+    sender = object.__new__(kv_transfer.KVCacheStoreLayerSendingThread)
     sender._active_put_keys = None
     sender.sync_save_events = [MagicMock(), MagicMock()]
     sender.final_layer_id = 1
@@ -695,15 +600,9 @@ def test_publication_requires_all_layer_copies_and_failures_revoke(ns, fault):
 
 
 @pytest.mark.parametrize("save_failed", [False, True])
-def test_actual_receive_handler_waits_for_source_before_overwrite(ns, save_failed):
-    import threading
-
+def test_actual_receive_handler_waits_for_source_before_overwrite(save_failed):
     events = []
-    definitions(STORE + "layerwise/layerwise_cache_layout.py", ns, {"reuse_sources"})
-    cls = isolated_method(
-        STORE + "layerwise/kv_transfer.py", "KVCacheStoreLayerRecvingThread", ("_handle_range_layer_task", "_wait_for_reuse_saves"), ns
-    )
-    receiver = cls()
+    receiver = object.__new__(kv_transfer.KVCacheStoreLayerRecvingThread)
     receiver.layer_save_finished_events = [threading.Event(), threading.Event()]
     receiver.layer_load_finished_events = [threading.Event(), threading.Event()]
     receiver.sync_save_events = [MagicMock(), MagicMock()]
@@ -729,7 +628,7 @@ def test_actual_receive_handler_waits_for_source_before_overwrite(ns, save_faile
 
     receiver.save_failure_checker = check_failure
     shared = NS()
-    meta = ns["LayerRangeReqMeta"]([], 1, [], [], [], [], [])
+    meta = metadata.LayerRangeReqMeta([], 1, [], [], [], [], [])
     receiver.group_builders = [NS(build_addrs=lambda *args: meta)]
     receiver._handle_range_request = lambda *args: events.append("actual_write")
     task = NS(shared_block_data=shared, group_id=0, layer_idx_in_group=0, final_group_layer=True)
@@ -763,26 +662,25 @@ def test_actual_receive_handler_waits_for_source_before_overwrite(ns, save_faile
         thread.join(timeout=2)
 
 
-
-
 @pytest.mark.parametrize("sliding_window, cacheable", [(None, True), (8, True), (8, False)])
-def test_dsv4_push_chunk_ranges_use_live_component_groups(ns, sliding_window, cacheable):
-    path = "vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/push_worker.py"
-    ns.update(
-        MambaSpec=type("MambaSpec", (), {}),
-        is_circular_kv_cache_spec=lambda _: False,
-        is_prefix_cacheable=lambda _: cacheable,
-        LayerTransferRequest=lambda *args: args,
-    )
-    ns["vllm_version_is"] = lambda _: False
-    definitions("vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/utils.py", ns, {"worker_rank_to_dcp_rank"})
-    worker = isolated_method(path, "MooncakePushConnectorWorker", "_build_layer_transfer_request", ns)()
+def test_dsv4_push_chunk_ranges_use_live_component_groups(sliding_window, cacheable):
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import push_worker
+
+    worker = object.__new__(push_worker.MooncakePushConnectorWorker)
     worker._get_layer_dcp_sizes = lambda *args: (1, 1)
     worker._layer_indices = {"component": 0}
     worker.layer_name_to_spec_index = {"component": 0}
-    worker.kv_cache_specs = [NS(sliding_window=sliding_window)]
-    worker.transfer_metadata = NS(group_indices=[1], block_size_scales=[[1]], layer_block_sizes=[4], cp_kv_cache_interleave_size=1)
-    peer = NS(layer_names=["component"], group_indices=[0], block_size_scales=[[1]], layer_block_sizes=[4], cp_kv_cache_interleave_size=1)
+    worker.kv_cache_specs = [NS(sliding_window=sliding_window, prefix_cacheable=cacheable)]
+    worker.transfer_metadata = NS(
+        group_indices=[1], block_size_scales=[[1]], layer_block_sizes=[4], cp_kv_cache_interleave_size=1
+    )
+    peer = NS(
+        layer_names=["component"],
+        group_indices=[0],
+        block_size_scales=[[1]],
+        layer_block_sizes=[4],
+        cp_kv_cache_interleave_size=1,
+    )
     d_prefix_tokens = 4 if sliding_window is None else 8
     destination = NS(
         transfer_params=dict(
@@ -801,25 +699,20 @@ def test_dsv4_push_chunk_ranges_use_live_component_groups(ns, sliding_window, ca
     intermediate = worker._build_layer_transfer_request("r", state, destination, "component")
     if sliding_window is None:
         transfer, event = intermediate
-        assert transfer == ("r", (3,), (7,), 4, 8)
+        assert transfer == push_worker.LayerTransferRequest("r", (3,), (7,), 4, 8)
         assert event == "event"
-        destination.sent_tokens["component"] = transfer[-1]
+        destination.sent_tokens["component"] = transfer.end_token
         assert worker._build_layer_transfer_request("r", state, destination, "component") is None
     else:
         assert intermediate is None
     state.available_layers["component"] = 11, "event"
     transfer, event = worker._build_layer_transfer_request("r", state, destination, "component")
-    expected = ("r", (4,), (8,), 8, 11)
+    expected = push_worker.LayerTransferRequest("r", (4,), (8,), 8, 11)
     assert transfer == expected
     assert event == "event"
 
 
-def test_shared_store_config_is_selected_from_multi_connector(ns):
-    ns["ASCEND_STORE_CONNECTORS"] = {"AscendStoreConnector"}
-    definitions("vllm_ascend/distributed/kv_transfer/utils/utils.py", ns, {"get_ascend_store_extra_config"})
-    definitions(STORE + "layerwise/cache_planner.py", ns, {
-        "get_layerwise_offload_config", "get_layerwise_ascend_store_config",
-    })
+def test_shared_store_config_is_selected_from_multi_connector():
     store = dict(
         kv_connector="AscendStoreConnector",
         kv_role="kv_producer",
@@ -829,15 +722,11 @@ def test_shared_store_config_is_selected_from_multi_connector(ns):
     config = NS(
         kv_connector="MultiConnector", kv_role="kv_producer", kv_connector_extra_config={"connectors": [store, peer]}
     )
-    assert ns["get_layerwise_offload_config"](config) is store["kv_connector_extra_config"]
+    assert cache_planner.get_layerwise_offload_config(config) is store["kv_connector_extra_config"]
 
 
-def test_cold_slot_wait_has_evidence_without_get(ns):
-    import threading
-
-    definitions(STORE + "layerwise/layerwise_cache_layout.py", ns, {"reuse_sources"})
-    cls = isolated_method(STORE + "layerwise/kv_transfer.py", "KVCacheStoreLayerRecvingThread", ("_copy_gva_layers", "_wait_for_reuse_saves"), ns)
-    receiver = cls()
+def test_cold_slot_wait_has_evidence_without_get():
+    receiver = object.__new__(kv_transfer.KVCacheStoreLayerRecvingThread)
     receiver.layer_save_finished_events = [threading.Event()]
     receiver.layer_save_finished_events[0].set()
     receiver.layer_load_finished_events = [threading.Event(), threading.Event()]
@@ -855,31 +744,42 @@ def test_cold_slot_wait_has_evidence_without_get(ns):
 @pytest.mark.parametrize("endpoint", [4095, 4096, 4097, 8193, 122798])
 @pytest.mark.parametrize("size", [128, 4096])
 @pytest.mark.parametrize("hash_lag", [0, 2])
-def test_transfer_suffix_snapshots_match_next_step_keys(ns, endpoint, size, hash_lag):
+def test_transfer_suffix_snapshots_match_next_step_keys(endpoint, size, hash_lag):
     total = (endpoint + size - 1) // size
     hashes = [str(i).encode() for i in range(max(0, endpoint // size - hash_lag))]
     transfer = 4096
     worker = make_shared_window_worker(size, transfer_granularity=transfer)
     request = NS(
-        target_token_len=endpoint, save_start_token=0, can_save=True,
-        block_ids_by_group=[list(range(1, total + 1))], store_masks=None,
+        target_token_len=endpoint,
+        save_start_token=0,
+        can_save=True,
+        block_ids_by_group=[list(range(1, total + 1))],
+        store_masks=None,
         req_id="request",
         layerwise_request_id="incarnation",
         load_spec=NS(
-            can_load=True, layerwise_previous_step=True, kvpool_cached_tokens=endpoint,
-            kvpool_store_skip_tokens=None, layerwise_snapshot_end_token=endpoint,
+            can_load=True,
+            layerwise_previous_step=True,
+            kvpool_cached_tokens=endpoint,
+            kvpool_store_skip_tokens=None,
+            layerwise_snapshot_end_token=endpoint,
         ),
     )
-    saved = ns["_save_entries"](worker, request, NS(), 0, hashes, {}, "incarnation")
+    saved = block_key_offload._save_entries(worker, request, NS(), 0, hashes, {}, "incarnation")
     saved_keys = {key for key, _ in saved}
-    worker._block_key_snapshots = {"request": {0: {
-        total - 1 if slot is None else slot: ns["BlockKeySnapshot"](key, endpoint)
-        for key, slot in saved if "offload_v1:" in key
-    }}}
+    worker._block_key_snapshots = {
+        "request": {
+            0: {
+                total - 1 if slot is None else slot: block_key_offload.BlockKeySnapshot(key, endpoint)
+                for key, slot in saved
+                if "offload_v1:" in key
+            }
+        }
+    }
     # Hashes arriving on the next scheduler step must not change which
     # namespace the preceding save used.
     for restore_hashes in (hashes, hashes + [b"new"] * 8):
-        loaded = ns["_load_entries"](worker, request, 0, restore_hashes, None)
+        loaded = block_key_offload._load_entries(worker, request, 0, restore_hashes, None)
         assert {key for key, _ in loaded} <= saved_keys
     if endpoint == 122798 and size == 128 and not hash_lag:
         assert sum("offload_v1:" in key and slot is not None for key, slot in saved) == 31
