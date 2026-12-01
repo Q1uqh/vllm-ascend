@@ -156,7 +156,7 @@ def make_shared_window_worker(page_tokens, *, window, transfer_granularity=None)
         grouped_block_size=[page_tokens],
         group_uses_align_state=[False],
         cache_transfer_granularity=page_tokens if transfer_granularity is None else transfer_granularity,
-        _block_key_windows={0: window},
+        kv_cache_config=NS(kv_cache_groups=[NS(kv_cache_spec=NS(num_retained_tokens=window - 1))]),
         vllm_config=NS(speculative_config=NS(method="mtp")),
         _reused_layers_by_group={0: {0}},
         _block_key_snapshots={},
@@ -187,14 +187,20 @@ def test_window_continuation_restores_live_pages_only():
 @pytest.mark.parametrize("method", [None, "mtp", "dspark"])
 def test_prefill_uses_same_window_for_save_and_continuation(method):
     window_start = block_key_offload._continuation_window_start
-    worker = NS(_block_key_windows={4: 8}, vllm_config=NS(speculative_config=NS(method=method) if method else None))
+    worker = make_shared_window_worker(2, window=8)
+    worker.vllm_config.speculative_config = NS(method=method) if method else None
+    group = worker.kv_cache_config.kv_cache_groups[0]
+    group.layer_names = ["swa"]
+    group.kv_cache_spec = block_key_offload.UniformTypeKVCacheSpecs(
+        block_size=2, kv_cache_specs={"swa": group.kv_cache_spec}
+    )
     saved = NS(target_token_len=114688, num_prompt_tokens=118046)
     resumed = NS(target_token_len=118046, num_prompt_tokens=118046)
-    assert window_start(worker, 4, 114688, 2, saved) == 57340
-    assert window_start(worker, 4, 114688, 2, resumed) == 57340
-    assert window_start(worker, 0, 114688, 128, resumed) is None
+    assert window_start(worker, 0, 114688, 2, saved) == 57340
+    assert window_start(worker, 0, 114688, 2, resumed) == 57340
+    assert window_start(worker, 1, 114688, 128, resumed) is None
     resumed.target_token_len += 1
-    assert window_start(worker, 4, 114688, 2, resumed) == (None if method else 57340)
+    assert window_start(worker, 0, 114688, 2, resumed) == (None if method else 57340)
 
 
 def test_aligned_prefill_saves_live_window_outside_public_store_mask():

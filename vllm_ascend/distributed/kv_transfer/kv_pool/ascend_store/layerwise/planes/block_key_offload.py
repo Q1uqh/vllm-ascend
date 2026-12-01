@@ -12,6 +12,8 @@ from __future__ import annotations
 from copy import copy
 from typing import TYPE_CHECKING, NamedTuple
 
+from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
+
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import require_aligned_batch_results
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import get_partial_block_index
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.block_key import selected
@@ -40,16 +42,27 @@ def _make_snapshot(
     return BlockKeySnapshot(key, endpoint)
 
 
+def _num_retained_tokens(worker, group: int) -> int | None:
+    config = getattr(worker, "kv_cache_config", None)
+    if config is None or group not in worker._reused_layers_by_group:
+        return None
+    cache_group = config.kv_cache_groups[group]
+    spec = cache_group.kv_cache_spec
+    if isinstance(spec, UniformTypeKVCacheSpecs):
+        spec = spec.kv_cache_specs[cache_group.layer_names[0]]
+    return getattr(spec, "num_retained_tokens", None)
+
+
 def _continuation_window_start(worker, group, endpoint, page_tokens, request=None):
-    window = getattr(worker, "_block_key_windows", {}).get(group)
-    if window is None:
+    retained_tokens = _num_retained_tokens(worker, group)
+    if retained_tokens is None:
         return None
     prompt_end = getattr(request, "num_prompt_tokens", None)
     in_prefill = prompt_end is not None and request.target_token_len <= prompt_end
     # Target prefill retains the same window with or without speculation.
     if not in_prefill and getattr(getattr(worker, "vllm_config", None), "speculative_config", None) is not None:
         return None
-    return max(0, endpoint - window + 1) // page_tokens
+    return max(0, endpoint - retained_tokens) // page_tokens
 
 
 def _load_entries(worker, request, group, hashes, mask):
@@ -73,7 +86,7 @@ def _load_entries(worker, request, group, hashes, mask):
             raise ValueError("Mooncake recurrent restore requires its exact saved snapshot endpoint")
         return [(snapshot.key, index)]
 
-    live_window = running and group in getattr(worker, "_block_key_windows", {})
+    live_window = running and _num_retained_tokens(worker, group) is not None
     first = _continuation_window_start(worker, group, tokens, size, request) if live_window else None
     checkpoint = getattr(worker, "_offload_active_pages", {}).get((request.req_id, group)) if live_window else None
     saved_pages = checkpoint[1] if checkpoint is not None else snapshots
@@ -224,7 +237,6 @@ def prepare_offload_sessions(
     get_slots = []
     put_slots: list[tuple[ReqMeta, str, int | None, int]] = []
     pending = {}
-    window_groups = getattr(worker, "_block_key_windows", {})
     next_snapshots: dict[str, dict[int, dict[int, BlockKeySnapshot]]] = {}
     for request_index, request in enumerate(requests):
         assert snapshot_batch_id is not None
@@ -248,7 +260,8 @@ def prepare_offload_sessions(
             view.load_key_block_offset = 0
             hashes = get_block_hashes(request.block_hashes, worker.grouped_block_size[group], worker.hash_block_size)
             mask = masks[group] if masks is not None else None
-            if cached != aligned and running and group not in window_groups:
+            has_live_window = _num_retained_tokens(worker, group) is not None
+            if cached != aligned and running and not has_live_window:
                 mask = None
             entries = _load_entries(worker, request, group, hashes, mask)
             view.load_block_keys = [None] * (max((index for _, index in entries), default=-1) + 1)
@@ -258,11 +271,10 @@ def prepare_offload_sessions(
             group_snapshots = snapshots.setdefault(group, previous.get(group, {}).copy())
             saves = _save_entries(worker, request, view, group, hashes, group_snapshots, snapshot_scope)
             if (
-                group in window_groups
+                has_live_window
                 and not worker.group_uses_align_state[group]
                 and request.can_save
                 and not request.is_last_chunk
-                and group in worker._reused_layers_by_group
             ):
                 pages = {index: key for key, index in entries}
                 for key, slot in saves:
