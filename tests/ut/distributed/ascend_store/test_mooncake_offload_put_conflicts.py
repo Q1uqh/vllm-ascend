@@ -11,16 +11,21 @@ import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes import block_key_offload
 
 
-def test_private_put_conflict_leaves_key_unowned():
-    key = "offload_v1:private"
-    worker = NS(
+@pytest.fixture
+def put_worker():
+    return NS(
         _filter_pool_existing_keys=Mock(side_effect=list),
-        _layerwise_key_batches=lambda keys: [keys],
+        _layerwise_key_batches=lambda keys: [keys] if keys else [],
         m_store=NS(batch_put_start=Mock(return_value=[-705])),
         _put_started_keys=set(),
         _put_started_keys_lock=threading.Lock(),
         _queue_layerwise_revoke_keys=Mock(),
     )
+
+
+def test_private_put_conflict_leaves_key_unowned(put_worker):
+    worker = put_worker
+    key = "offload_v1:private"
     request = NS(save_block_keys=[None])
     block_key_offload._open_puts(worker, [(request, key, 0, 128)])
 
@@ -31,33 +36,22 @@ def test_private_put_conflict_leaves_key_unowned():
     worker._queue_layerwise_revoke_keys.assert_not_called()
 
 
-def test_put_rejection_revokes_only_owned_sessions():
-    calls = []
-
-    def put(keys, sizes):
-        calls.append(keys)
-        return [0, -705, -1]
-
-    worker = NS(
-        _filter_pool_existing_keys=lambda keys: list(keys),
-        _layerwise_key_batches=lambda keys: [keys],
-        m_store=NS(batch_put_start=put),
-        _put_started_keys=set(),
-        _put_started_keys_lock=threading.Lock(),
-        _queue_layerwise_revoke_keys=Mock(),
-    )
+def test_put_rejection_revokes_only_owned_sessions(put_worker):
+    worker = put_worker
+    worker.m_store.batch_put_start.return_value = [0, -705, -1]
     request = NS(req_id="r", layerwise_request_id="inc", target_token_len=128, save_block_keys=[None, None, None])
     with pytest.raises(RuntimeError):
         block_key_offload._open_puts(
             worker, [(request, "owned", 0, 128), (request, "competing", 1, 128), (request, "failed", 2, 128)]
         )
-    assert calls == [["owned", "competing", "failed"]]
+    worker.m_store.batch_put_start.assert_called_once_with(["owned", "competing", "failed"], [128] * 3)
     revoked = {key for call in worker._queue_layerwise_revoke_keys.call_args_list for key in call.args[0]}
     assert revoked == {"owned"}
 
 
-def test_window_continuation_keeps_public_key_after_conflict():
-    worker = NS(
+def test_window_continuation_keeps_public_key_after_conflict(put_worker):
+    worker = put_worker
+    vars(worker).update(
         _layer_load_aborted=threading.Event(),
         _block_key_snapshots={},
         _reused_layers_by_group={0: [0]},
@@ -66,12 +60,6 @@ def test_window_continuation_keeps_public_key_after_conflict():
         _compute_reachable_load_masks=lambda request, aligned: None,
         _open_layerwise_get_sessions=Mock(),
         _check_hybrid_load_errors=Mock(),
-        _filter_pool_existing_keys=list,
-        _layerwise_key_batches=lambda keys: [keys] if keys else [],
-        m_store=NS(batch_put_start=Mock(return_value=[-705])),
-        _put_started_keys=set(),
-        _put_started_keys_lock=threading.Lock(),
-        _queue_layerwise_revoke_keys=Mock(),
         cacheable_group_ids=[0],
         cache_transfer_granularity=128,
         grouped_block_size=[128],

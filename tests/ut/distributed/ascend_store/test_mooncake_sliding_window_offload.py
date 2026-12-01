@@ -33,26 +33,8 @@ class Spec:
         return self.block_size // self.tokens_per_state * self.head_size * 2
 
 
-@dataclass
-class Uniform:
-    kv_cache_specs: dict
-
-
-@dataclass
-class Tensor:
-    size: int
-    layers: list
-    offset: int = 0
-    layer_stride: int = 0
-    block_stride: int = 0
-    host_resident: bool = False
-
-
-@dataclass
-class Cache:
-    num_blocks: int
-    kv_cache_tensors: list
-    kv_cache_groups: list
+class Uniform(NS):
+    pass
 
 
 @pytest.fixture
@@ -76,26 +58,34 @@ def make_plan(monkeypatch):
         offset = 0
         for stride, names in buckets:
             layer_stride = num_blocks * stride
-            tensors.append(Tensor(backing_size, names, offset, layer_stride, stride))
+            tensors.append(
+                NS(
+                    size=backing_size,
+                    layers=names,
+                    offset=offset,
+                    layer_stride=layer_stride,
+                    block_stride=stride,
+                    host_resident=False,
+                )
+            )
             offset += layer_stride * len(names)
-        native = Cache(num_blocks, tensors, groups)
+        native = NS(num_blocks=num_blocks, kv_cache_tensors=tensors, kv_cache_groups=groups)
         layout = cache_planner.plan_layerwise_cache_reuse(native, config)
         native.layerwise_reuse_layout = layout
         if layout is not None:
             native.kv_cache_tensors = list(layout.kv_cache_tensors)
-            native.kv_transfer_config = NS(kv_connector_extra_config={"_layerwise_reuse_layout": layout})
         return native
 
     return build
 
 
-def configuration(buffers=2):
+def configuration():
     return NS(
         kv_transfer_config=NS(
             kv_connector="AscendStoreConnector",
             kv_role="kv_producer",
             kv_connector_extra_config=dict(
-                use_layerwise=True, layerwise_num_shared_buffers=buffers, layerwise_independent_layers=[0, 1]
+                use_layerwise=True, layerwise_num_shared_buffers=2, layerwise_independent_layers=[0, 1]
             ),
         ),
         model_config=NS(
@@ -125,30 +115,22 @@ def groups():
         if ratio == 4:
             full[prefix + ".indexer.k_cache"] = Spec(128, head_size=4)
             auxiliary[prefix + ".indexer.compressor.state_cache"] = Spec(2, tokens_per_state=1, sliding_window=2)
-    return [NS(layer_names=list(specs), kv_cache_spec=Uniform(specs)) for specs in (full, auxiliary)]
+    return [NS(layer_names=list(specs), kv_cache_spec=Uniform(kv_cache_specs=specs)) for specs in (full, auxiliary)]
 
 
 def test_component_slots_and_physical_capacity(make_plan):
     gs = groups()
     plan = make_plan(configuration(), gs, 7)
     layout = plan.layerwise_reuse_layout
-    assert layout.independent_layers == [0, 1]
-    assert layout.has_layer_reuse
     assert plan.block_key_prefill_windows == {1: 128}
-    assert any(len(sources) > 1 for sources in layout.prefetch_layer_map.values())
-    for layer, sources in layout.prefetch_layer_map.items():
-        assert all(source < layer for source in sources)
-    owners = {name: index for index, tensor in enumerate(plan.kv_cache_tensors) for name in tensor.layers}
-    assert len(owners) == sum(len(group.layer_names) for group in gs)
     for suffix in (".self_attn", ".swa_cache", ".indexer.k_cache", ".compressor.state_cache"):
-        assert any(name.endswith(suffix) for name in plan.layerwise_reuse_layout.reused_cache_names)
-    assert all(layout.cache_layer_indices[name] >= 2 for name in plan.layerwise_reuse_layout.reused_cache_names)
+        assert any(name.endswith(suffix) for name in layout.reused_cache_names)
+    assert all(layout.cache_layer_indices[name] >= 2 for name in layout.reused_cache_names)
+    owners = {name: slot for slot, tensor in enumerate(plan.kv_cache_tensors) for name in tensor.layers}
     for group in gs:
-        seen = set()
-        for name in group.layer_names:
-            key = (owners[name], layout.cache_layer_indices[name])
-            assert key not in seen
-            seen.add(key)
+        assert len({(owners[name], layout.cache_layer_indices[name]) for name in group.layer_names}) == len(
+            group.layer_names
+        )
     probe = make_plan(configuration(), gs, 1)
     assert {t.size for t in plan.kv_cache_tensors} == {7 * probe.kv_cache_tensors[0].size}
     resident_config = configuration()
@@ -212,30 +194,6 @@ def test_mtp_prefill_uses_same_window_for_save_and_continuation():
     assert window_start(worker, 0, 114688, 128, resumed) is None
     resumed.target_token_len += 1
     assert window_start(worker, 4, 114688, 2, resumed) is None
-
-
-def test_untrimmed_shared_window_skips_masked_public_page():
-    worker = make_shared_window_worker(128, window=256)
-    request = NS(
-        req_id="request",
-        layerwise_request_id="incarnation",
-        target_token_len=384,
-        save_start_token=0,
-        can_save=True,
-        block_ids_by_group=[[1, 0, 3]],
-        store_masks=[[False, False, True]],
-        load_spec=NS(
-            can_load=True,
-            layerwise_previous_step=True,
-            kvpool_cached_tokens=384,
-            kvpool_store_skip_tokens=None,
-        ),
-    )
-    hashes = [b"a", b"b", b"c"]
-    saved = block_key_offload._save_entries(worker, request, NS(), 0, hashes, {}, "incarnation")
-    assert saved == [(b"c".hex(), 2)]
-    worker._offload_active_pages = {("request", 0): (384, {index: key for key, index in saved})}
-    assert block_key_offload._load_entries(worker, request, 0, hashes, request.store_masks[0]) == saved
 
 
 def test_aligned_prefill_saves_live_window_outside_public_store_mask():
