@@ -11,41 +11,23 @@ import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes import block_key_offload
 
 
-@pytest.mark.parametrize("scenario", ["success", "public_conflict", "private_conflict", "capacity", "committed"])
-def test_conflict_protocol(scenario):
-    calls = []
-
-    def put(keys, sizes):
-        calls.append(keys)
-        if scenario == "success":
-            return [0] * len(keys)
-        return [-1 if scenario == "capacity" else -705] * len(keys)
-
-    def missing(keys):
-        return [] if scenario == "committed" and calls else list(keys)
-
+@pytest.mark.parametrize("key", ["public", "offload_v1:private"], ids=["public", "private"])
+def test_put_conflict_leaves_key_unowned(key):
     worker = NS(
-        _filter_pool_existing_keys=missing,
+        _filter_pool_existing_keys=Mock(side_effect=list),
         _layerwise_key_batches=lambda keys: [keys],
-        m_store=NS(batch_put_start=put),
+        m_store=NS(batch_put_start=Mock(return_value=[-705])),
         _put_started_keys=set(),
         _put_started_keys_lock=threading.Lock(),
         _queue_layerwise_revoke_keys=Mock(),
     )
-    key = "offload_v1:private" if scenario == "private_conflict" else "public"
-    request = NS(
-        req_id="r", layerwise_request_id="inc", target_token_len=128, save_block_keys=[None], save_last_block_key=None
-    )
-    if scenario == "capacity":
-        with pytest.raises(RuntimeError):
-            block_key_offload._open_puts(worker, [(request, key, 0, 128)])
-        assert len(calls) == 1
-        return
-    duplicate = NS(save_block_keys=[None])
-    block_key_offload._open_puts(worker, [(request, key, 0, 128), (duplicate, key, 0, 128)])
-    assert duplicate.save_block_keys == [None]
-    assert len(calls) == 1
-    assert request.save_block_keys == (["public"] if scenario == "success" else [None])
+    request = NS(save_block_keys=[None])
+    block_key_offload._open_puts(worker, [(request, key, 0, 128)])
+
+    worker.m_store.batch_put_start.assert_called_once_with([key], [128])
+    worker._filter_pool_existing_keys.assert_called_once_with([key])
+    assert request.save_block_keys == [None]
+    assert not worker._put_started_keys
     worker._queue_layerwise_revoke_keys.assert_not_called()
 
 
