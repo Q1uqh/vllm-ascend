@@ -203,6 +203,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self.physical_layer_to_group_layers: dict[int, list[tuple[int, int]]] = {}
         self._global_to_local_layer: dict[int, int] = {}
         self._reused_layers_by_group: dict[int, set[int]] = {}
+        self._block_key_windows: dict[int, int] = {}
         self._recurrent_layers: set[int] = set()
         stage_num_layers = self.num_layers
         dflash_draft_names = set(getattr(self, "dflash_draft_layer_names", ()))
@@ -336,6 +337,13 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 }
                 if layers:
                     self._reused_layers_by_group[group_id] = layers
+                    if self.use_block_key_layerwise:
+                        spec = layer_specs[group.layer_names[0]]
+                        window = getattr(spec, "sliding_window", None)
+                        if window is not None:
+                            self._block_key_windows[group_id] = window + (
+                                getattr(spec, "extra_retained_tokens", 0) or 0
+                            )
         elif self.use_layerwise_transfer:
             stage_start = self.layerwise_key_layer_offset
             stage_layers = range(stage_start, stage_start + stage_num_layers)

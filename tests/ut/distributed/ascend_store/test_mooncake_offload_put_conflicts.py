@@ -66,7 +66,7 @@ def test_window_continuation_keeps_public_key_after_conflict(put_worker):
         hash_block_size=128,
         group_uses_align_state=[False],
         group_block_len=[[128]],
-        kv_cache_config=NS(block_key_prefill_windows={0: 128}),
+        _block_key_windows={0: 128},
     )
     request = NS(
         req_id="r",

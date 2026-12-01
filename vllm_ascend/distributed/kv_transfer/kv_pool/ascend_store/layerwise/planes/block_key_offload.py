@@ -41,12 +41,15 @@ def _make_snapshot(
 
 
 def _continuation_window_start(worker, group, endpoint, page_tokens, request=None):
-    config = getattr(worker, "kv_cache_config", None)
-    window = getattr(config, "block_key_continuation_windows", {}).get(group)
-    prefill_end = getattr(request, "num_prompt_tokens", None)
-    if window is None and prefill_end is not None and request.target_token_len <= prefill_end:
-        window = getattr(config, "block_key_prefill_windows", {}).get(group)
-    return None if window is None else max(0, endpoint - window + 1) // page_tokens
+    window = getattr(worker, "_block_key_windows", {}).get(group)
+    if window is None:
+        return None
+    prompt_end = getattr(request, "num_prompt_tokens", None)
+    in_prefill = prompt_end is not None and request.target_token_len <= prompt_end
+    # Target prefill retains the same window with or without speculation.
+    if not in_prefill and getattr(getattr(worker, "vllm_config", None), "speculative_config", None) is not None:
+        return None
+    return max(0, endpoint - window + 1) // page_tokens
 
 
 def _load_entries(worker, request, group, hashes, mask):
@@ -70,12 +73,9 @@ def _load_entries(worker, request, group, hashes, mask):
             raise ValueError("Mooncake recurrent restore requires its exact saved snapshot endpoint")
         return [(snapshot.key, index)]
 
-    config = getattr(worker, "kv_cache_config", None)
-    live_window = running and group in getattr(config, "block_key_prefill_windows", {})
+    live_window = running and group in getattr(worker, "_block_key_windows", {})
     first = _continuation_window_start(worker, group, tokens, size, request) if live_window else None
-    checkpoint = getattr(worker, "_offload_active_pages", {}).get(
-        (request.req_id, group)
-    ) if live_window else None
+    checkpoint = getattr(worker, "_offload_active_pages", {}).get((request.req_id, group)) if live_window else None
     saved_pages = checkpoint[1] if checkpoint is not None else snapshots
     entries = []
     for index in range(first or 0, end):
@@ -197,9 +197,7 @@ def _open_puts(worker, slots):
             started.update(opened)
             with worker._put_started_keys_lock:
                 worker._put_started_keys.update(opened)
-            rejected = [
-                key for key, code in zip(batch, codes, strict=True) if code not in (0, _OBJECT_ALREADY_EXISTS)
-            ]
+            rejected = [key for key, code in zip(batch, codes, strict=True) if code not in (0, _OBJECT_ALREADY_EXISTS)]
             if rejected and worker._filter_pool_existing_keys(rejected):
                 raise RuntimeError("Mooncake offload could not open a required PUT session")
     except Exception:
@@ -226,8 +224,7 @@ def prepare_offload_sessions(
     get_slots = []
     put_slots: list[tuple[ReqMeta, str, int | None, int]] = []
     pending = {}
-    config = getattr(worker, "kv_cache_config", None)
-    window_groups = getattr(config, "block_key_prefill_windows", {})
+    window_groups = getattr(worker, "_block_key_windows", {})
     next_snapshots: dict[str, dict[int, dict[int, BlockKeySnapshot]]] = {}
     for request_index, request in enumerate(requests):
         assert snapshot_batch_id is not None
@@ -278,9 +275,7 @@ def prepare_offload_sessions(
                 checkpoint_pages = {
                     index: key for index, key in pages.items() if (first or 0) <= index < len(ids) and ids[index]
                 }
-                pending[(request.req_id, group)] = (
-                    request.target_token_len, checkpoint_pages
-                )
+                pending[(request.req_id, group)] = (request.target_token_len, checkpoint_pages)
             put_slots.extend((view, key, slot, sum(worker.group_block_len[group])) for key, slot in saves)
             groups[group].append(view)
     try:

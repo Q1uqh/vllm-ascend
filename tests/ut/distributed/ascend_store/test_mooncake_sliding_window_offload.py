@@ -122,7 +122,6 @@ def test_component_slots_and_physical_capacity(make_plan):
     gs = groups()
     plan = make_plan(configuration(), gs, 7)
     layout = plan.layerwise_reuse_layout
-    assert plan.block_key_prefill_windows == {1: 128}
     for suffix in (".self_attn", ".swa_cache", ".indexer.k_cache", ".compressor.state_cache"):
         assert any(name.endswith(suffix) for name in layout.reused_cache_names)
     assert all(layout.cache_layer_indices[name] >= 2 for name in layout.reused_cache_names)
@@ -157,7 +156,8 @@ def make_shared_window_worker(page_tokens, *, window, transfer_granularity=None)
         grouped_block_size=[page_tokens],
         group_uses_align_state=[False],
         cache_transfer_granularity=page_tokens if transfer_granularity is None else transfer_granularity,
-        kv_cache_config=NS(block_key_prefill_windows={0: window}),
+        _block_key_windows={0: window},
+        vllm_config=NS(speculative_config=NS(method="mtp")),
         _reused_layers_by_group={0: {0}},
         _block_key_snapshots={},
         _is_layerwise_save_owner=lambda group: True,
@@ -184,16 +184,17 @@ def test_window_continuation_restores_live_pages_only():
         block_key_offload._load_entries(worker, request, 0, [], None)
 
 
-def test_mtp_prefill_uses_same_window_for_save_and_continuation():
+@pytest.mark.parametrize("method", [None, "mtp", "dspark"])
+def test_prefill_uses_same_window_for_save_and_continuation(method):
     window_start = block_key_offload._continuation_window_start
-    worker = NS(kv_cache_config=NS(block_key_prefill_windows={4: 8}))
+    worker = NS(_block_key_windows={4: 8}, vllm_config=NS(speculative_config=NS(method=method) if method else None))
     saved = NS(target_token_len=114688, num_prompt_tokens=118046)
     resumed = NS(target_token_len=118046, num_prompt_tokens=118046)
     assert window_start(worker, 4, 114688, 2, saved) == 57340
     assert window_start(worker, 4, 114688, 2, resumed) == 57340
     assert window_start(worker, 0, 114688, 128, resumed) is None
     resumed.target_token_len += 1
-    assert window_start(worker, 4, 114688, 2, resumed) is None
+    assert window_start(worker, 4, 114688, 2, resumed) == (None if method else 57340)
 
 
 def test_aligned_prefill_saves_live_window_outside_public_store_mask():
