@@ -700,8 +700,6 @@ class BaseKVPoolWorker(ABC):
                     )
             layer_cache_entry_offsets.append(len(group_addrs))
         if shared_names is not None:
-            if not hasattr(self, "group_shared_cache_entries"):
-                self.group_shared_cache_entries = {}
             self.group_shared_cache_entries[group_id] = shared_entries
         self.group_kv_caches_base_addr[group_id] = group_addrs
         self.group_block_len[group_id] = group_block_lens
@@ -813,6 +811,7 @@ class BaseKVPoolWorker(ABC):
         self.group_block_stride: dict[int, list[int]] = {}
         self.group_layer_cache_entry_offsets: dict[int, list[int]] = {}
         self.group_cache_entry_segments: dict[int, list[tuple[int, int]]] = {}
+        self.group_shared_cache_entries: dict[int, list[bool]] = {}
         self.kv_caches = kv_caches
         if self.use_kvpp:
             self.physical_layer_to_group_layers.clear()
