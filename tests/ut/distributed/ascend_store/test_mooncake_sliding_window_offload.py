@@ -41,7 +41,6 @@ class Uniform(NS):
 def make_plan(monkeypatch):
     monkeypatch.setattr(cache_planner, "resolve_obj_by_qualname", lambda _: {Spec: True})
     monkeypatch.setattr(layerwise_cache_layout, "UniformTypeKVCacheSpecs", Uniform)
-    monkeypatch.setattr(cache_reuse, "UniformTypeKVCacheSpecs", Uniform)
     monkeypatch.setattr(layerwise_cache_layout, "get_dtype_size", lambda dtype: 2)
     monkeypatch.setattr(cache_planner, "round_up", lambda size, alignment: -(-size // alignment) * alignment)
 
