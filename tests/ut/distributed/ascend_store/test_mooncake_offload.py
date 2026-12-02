@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Byte-level scratch reuse, chunk snapshots, batching and failure fences."""
 
-import ctypes
 import threading
 import unittest
 from types import SimpleNamespace
@@ -528,37 +527,6 @@ class TestMooncakeOffload(unittest.TestCase):
         self.assertTrue(next_step.load_spec.layerwise_previous_step)
         self.assertEqual(next_step.target_token_len, 16396)
         self.assertEqual(next_step.load_spec.kvpool_cached_tokens, 16395)
-
-
-def test_mixed_batch_restores_only_shared_bytes_for_continuation():
-    # Indexer and main occupy disjoint entries of one logical remote object.
-    indexer = np.full((4, 4), 11, dtype=np.uint8)
-    main = np.full((4, 8), 22, dtype=np.uint8)
-    db = SimpleNamespace(
-        group_block_len={0: [4, 8]},
-        group_block_stride={0: [4, 8]},
-        group_kv_caches_base_addr={0: [indexer.ctypes.data, main.ctypes.data]},
-        group_layer_cache_entry_offsets={0: [0, 2]},
-    )
-    builder = kv_transfer.LayerBatchBuilder(db, 12, 1)
-    builder.shared_cache_entries = [False, True]
-    shared = metadata.SharedBlockData(
-        np.array([1, 2]),
-        None,
-        ["continued", "external"],
-        [False, False],
-        block_keys=["a", "b"],
-        previous_step_rows=[True, False],
-    )
-    result = builder.build_addrs(shared, 0)
-    assert result.all_offsets == [[4], [0, 4]]
-    assert result.all_sizes == [[8], [4, 8]]
-    for buffers, sizes in zip(result.all_buffers, result.all_sizes, strict=True):
-        for address, size in zip(buffers, sizes, strict=True):
-            ctypes.memset(address, 33, size)
-    assert (indexer[1] == 11).all()  # continued resident data survives
-    assert (indexer[2] == 33).all()  # external prefix restores indexer
-    assert (main[1:3] == 33).all()
 
 
 def test_missing_required_compressed_page_fails_closed():

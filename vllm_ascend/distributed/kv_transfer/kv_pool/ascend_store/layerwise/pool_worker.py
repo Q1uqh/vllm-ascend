@@ -438,9 +438,6 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                     layer_byte_offset=layer_byte_offset,
                 )
             )
-        shared_entries = getattr(self, "group_shared_cache_entries", {})
-        for group_id, builder in enumerate(builders):
-            builder.shared_cache_entries = shared_entries.get(group_id)
         return builders
 
     def configure_dspark_prefix_cache(self, keys: DSparkPrefixKeys) -> None:
