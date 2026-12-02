@@ -183,6 +183,50 @@ def test_window_continuation_restores_live_pages_only():
         block_key_offload._load_entries(worker, request, 0, [], None)
 
 
+def test_pcp_replica_plans_same_checkpoint_without_puts(monkeypatch):
+    open_puts = MagicMock()
+    monkeypatch.setattr(block_key_offload, "_open_puts", open_puts)
+
+    for owner, block_ids in ((True, [10, 11]), (False, [20, 21])):
+        worker = make_shared_window_worker(32, window=64)
+        worker._is_layerwise_save_owner = lambda group: owner
+        worker.cacheable_group_ids = [0]
+        worker.hash_block_size = 32
+        worker.group_block_len = [[64]]
+        worker._compute_reachable_load_masks = lambda *_: None
+        worker._open_layerwise_get_sessions = MagicMock()
+        worker._check_hybrid_load_errors = MagicMock()
+        worker._layer_load_aborted = MagicMock()
+        request = NS(
+            req_id="request",
+            target_token_len=64,
+            num_prompt_tokens=96,
+            is_last_chunk=False,
+            save_start_token=0,
+            can_save=True,
+            block_ids_by_group=[block_ids],
+            store_masks=[[False, True]],
+            load_spec=None,
+            block_hashes=[b"first", b"second"],
+        )
+        block_key_offload.prepare_offload_sessions(worker, [request], "batch")
+        put_slots = open_puts.call_args.args[1]
+        assert len(put_slots) == (2 if owner else 0)
+        pages = {0: "offload_v1:batch:0:64:0", 1: b"second".hex()}
+        assert worker._offload_pending_pages == {("request", 0): (64, pages)}
+
+        worker._offload_active_pages = worker._offload_pending_pages.copy()
+        request.target_token_len = 96
+        request.is_last_chunk = True
+        request.can_save = False
+        request.load_spec = NS(can_load=True, layerwise_previous_step=True, kvpool_cached_tokens=64)
+        block_key_offload.prepare_offload_sessions(worker, [request], "next-batch")
+        slots = worker._open_layerwise_get_sessions.call_args.args[0]
+        assert [(key, block_id, index) for _, key, block_id, index in slots] == [
+            (pages[index], block_id, index) for index, block_id in enumerate(block_ids)
+        ]
+
+
 @pytest.mark.parametrize("method", [None, "mtp", "dspark"])
 def test_prefill_uses_same_window_for_save_and_continuation(method):
     window = block_key_offload._continuation_window

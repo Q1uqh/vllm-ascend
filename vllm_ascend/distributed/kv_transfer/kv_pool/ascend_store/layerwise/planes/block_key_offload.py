@@ -193,7 +193,7 @@ def _save_entries(worker, request, view, group, hashes, snapshots, snapshot_scop
     if partial is not None:
         snapshot = snapshots[partial] = _make_snapshot(worker, group, partial, tokens, snapshot_scope)
         entries.append((snapshot.key, None))
-    return entries if worker._is_layerwise_save_owner(group) else []
+    return entries
 
 
 def _open_puts(worker, slots):
@@ -276,12 +276,12 @@ def prepare_offload_sessions(
                 get_slots.append((view, key, request.block_ids_by_group[group][index], index))
             group_snapshots = snapshots.setdefault(group, previous.get(group, {}).copy())
             saves = _save_entries(worker, request, view, group, hashes, group_snapshots, snapshot_scope)
+            # Replicas track the same logical checkpoint even when only the owner writes.
             if (
                 has_live_window
                 and not worker.group_uses_align_state[group]
                 and request.can_save
                 and not request.is_last_chunk
-                and worker._is_layerwise_save_owner(group)
             ):
                 pages = {index: key for key, index in entries}
                 for key, slot in saves:
@@ -296,7 +296,9 @@ def prepare_offload_sessions(
                     index: key for index, key in pages.items() if first <= index < len(ids) and ids[index]
                 }
                 pending[(request.req_id, group)] = (request.target_token_len, checkpoint_pages)
-            put_slots.extend((view, key, slot, sum(worker.group_block_len[group])) for key, slot in saves)
+            if saves and worker._is_layerwise_save_owner(group):
+                size_bytes = sum(worker.group_block_len[group])
+                put_slots.extend((view, key, slot, size_bytes) for key, slot in saves)
             groups[group].append(view)
     try:
         worker._open_layerwise_get_sessions(get_slots)

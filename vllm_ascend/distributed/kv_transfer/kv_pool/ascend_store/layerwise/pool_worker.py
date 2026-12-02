@@ -676,11 +676,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             if self.tp_size > 1:
                 get_tp_group().barrier()
             if self.pcp_size > 1:
-                pcp_group = get_pcp_group()
-                if getattr(self, "block_key_hybrid", False) and self.dcp_size == 1 and not self.use_kvpp:
-                    self._sync_pcp_window_checkpoints(pcp_group)
-                else:
-                    pcp_group.barrier()
+                get_pcp_group().barrier()
         self.current_layer = 0
         self._dflash_save_pending = False
         self.layerwise_retrievers: list[Any] = []
@@ -696,21 +692,6 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             self.kv_recv_thread.load_disabled.clear()
         self._snapshot_batch_id = metadata.snapshot_batch_id
         self.process_layer_data(metadata.requests)
-
-    def _sync_pcp_window_checkpoints(self, pcp_group) -> None:
-        """Publish replicated window checkpoints after the writer drains its PUTs."""
-        active = getattr(self, "_offload_active_pages", {})
-        checkpoints = None
-        if self.pcp_rank == 0:
-            checkpoints = {
-                identity: checkpoint
-                for identity, checkpoint in active.items()
-                if identity[1] not in self.sharded_mamba_group_ids
-            }
-        checkpoints = pcp_group.broadcast_object(checkpoints, src=0)
-        if self.pcp_rank != 0 and checkpoints:
-            active.update(checkpoints)
-            self._offload_active_pages = active
 
     def _is_layerwise_save_leader(self) -> bool:
         """Exactly one rank per (pcp, dcp, head_or_tp) group saves/allocates.
