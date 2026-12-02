@@ -18,7 +18,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base impor
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
     get_partial_block_index,
     sliding_window_pages,
-    validate_window_endpoint,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.block_key import selected
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
@@ -92,8 +91,6 @@ def _load_entries(worker, request, group, hashes, mask):
 
     live_window = running and _num_retained_tokens(worker, group) is not None
     window = _continuation_window(worker, group, tokens, size, request) if live_window else None
-    if window is not None:
-        validate_window_endpoint(request, group, ids, window)
     checkpoint = getattr(worker, "_offload_active_pages", {}).get((request.req_id, group)) if live_window else None
     saved_pages = checkpoint[1] if checkpoint is not None else snapshots
     entries = []
@@ -167,8 +164,6 @@ def _save_entries(worker, request, view, group, hashes, snapshots, snapshot_scop
         public_tokens = min(tokens, len(hashes) * size) // transfer_size * transfer_size
         snapshot_start = public_tokens // size
     window = _continuation_window(worker, group, tokens, size, request) if reuses_buffer and not recurrent else None
-    if window is not None:
-        validate_window_endpoint(request, group, ids, window)
 
     entries = []
     for index in range(start, end):

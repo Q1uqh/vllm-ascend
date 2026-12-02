@@ -20,13 +20,6 @@ def sliding_window_pages(endpoint: int, retained_tokens: int, page_tokens: int) 
     return slice(first, stop)
 
 
-def validate_window_endpoint(
-    request: ReqMeta, group: int, ids: Sequence[int] | np.ndarray, window: slice, *, private_tail: bool = False
-) -> None:
-    if (window.start < window.stop or private_tail) and (window.stop > len(ids) or ids[window.stop - 1] == 0):
-        raise ValueError(f"Window endpoint has no allocated page: request={request.req_id} group={group}")
-
-
 @dataclass(order=True)
 class LayerPoolKey(PoolKey):
     """A key for the layer cache engine"""

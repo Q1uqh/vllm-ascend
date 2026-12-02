@@ -61,7 +61,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata
     get_partial_block_index,
     masked_block_runs,
     sliding_window_pages,
-    validate_window_endpoint,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes import make_data_plane
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
@@ -1182,6 +1181,14 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 pages.append((group, spec.block_size, ids, window))
         return pages
 
+    @staticmethod
+    def _validate_window_endpoint(
+        request: ReqMeta, group: int, ids: Sequence[int] | np.ndarray, window: slice, *, private_tail: bool = False
+    ) -> None:
+        if (window.start < window.stop or private_tail) and (window.stop > len(ids) or ids[window.stop - 1] == 0):
+            raise ValueError(f"Window endpoint has no allocated page: request={request.req_id} group={group}")
+
+
     def _apply_sliding_window_masks(
         self,
         request: ReqMeta,
@@ -1195,7 +1202,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             request.target_token_len > len(request.block_hashes) * self.hash_block_size
         )
         for group, block_size, ids, window in windows:
-            validate_window_endpoint(request, group, ids, window, private_tail=private_tail)
+            self._validate_window_endpoint(request, group, ids, window, private_tail=private_tail)
             mask = np.zeros(len(ids), dtype=np.bool_)
 
             if include_checkpoint:
