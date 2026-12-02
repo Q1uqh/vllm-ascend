@@ -185,7 +185,7 @@ def test_window_continuation_restores_live_pages_only():
 
 @pytest.mark.parametrize("method", [None, "mtp", "dspark"])
 def test_prefill_uses_same_window_for_save_and_continuation(method):
-    window = block_key_offload._continuation_window
+    window_start = block_key_offload._continuation_window_start
     worker = make_shared_window_worker(2, window=8)
     worker.vllm_config.speculative_config = NS(method=method) if method else None
     group = worker.kv_cache_config.kv_cache_groups[0]
@@ -195,11 +195,11 @@ def test_prefill_uses_same_window_for_save_and_continuation(method):
     )
     saved = NS(target_token_len=114688, num_prompt_tokens=118046)
     resumed = NS(target_token_len=118046, num_prompt_tokens=118046)
-    assert window(worker, 0, 114688, 2, saved) == slice(57340, 57344)
-    assert window(worker, 0, 114688, 2, resumed) == slice(57340, 57344)
-    assert window(worker, 1, 114688, 128, resumed) is None
+    assert window_start(worker, 0, 114688, 2, saved) == 57340
+    assert window_start(worker, 0, 114688, 2, resumed) == 57340
+    assert window_start(worker, 1, 114688, 128, resumed) is None
     resumed.target_token_len += 1
-    assert window(worker, 0, 114688, 2, resumed) == (None if method else slice(57340, 57344))
+    assert window_start(worker, 0, 114688, 2, resumed) == (None if method else 57340)
 
 
 def test_aligned_prefill_saves_live_window_outside_public_store_mask():

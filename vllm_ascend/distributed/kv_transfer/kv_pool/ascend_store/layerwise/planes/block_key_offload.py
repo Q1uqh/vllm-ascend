@@ -15,11 +15,7 @@ from typing import TYPE_CHECKING, NamedTuple
 from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import require_aligned_batch_results
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
-    get_partial_block_index,
-    sliding_window_pages,
-    validate_window_endpoint,
-)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import get_partial_block_index
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.block_key import selected
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     ReqMeta,
@@ -57,7 +53,7 @@ def _num_retained_tokens(worker, group: int) -> int | None:
     return getattr(spec, "num_retained_tokens", None)
 
 
-def _continuation_window(worker, group, endpoint, page_tokens, request) -> slice | None:
+def _continuation_window_start(worker, group, endpoint, page_tokens, request=None):
     retained_tokens = _num_retained_tokens(worker, group)
     if retained_tokens is None:
         return None
@@ -66,7 +62,7 @@ def _continuation_window(worker, group, endpoint, page_tokens, request) -> slice
     # Target prefill retains the same window with or without speculation.
     if not in_prefill and getattr(getattr(worker, "vllm_config", None), "speculative_config", None) is not None:
         return None
-    return sliding_window_pages(endpoint, retained_tokens, page_tokens)
+    return max(0, endpoint - retained_tokens) // page_tokens
 
 
 def _load_entries(worker, request, group, hashes, mask):
@@ -91,13 +87,11 @@ def _load_entries(worker, request, group, hashes, mask):
         return [(snapshot.key, index)]
 
     live_window = running and _num_retained_tokens(worker, group) is not None
-    window = _continuation_window(worker, group, tokens, size, request) if live_window else None
-    if window is not None:
-        validate_window_endpoint(request, group, ids, window)
+    first = _continuation_window_start(worker, group, tokens, size, request) if live_window else None
     checkpoint = getattr(worker, "_offload_active_pages", {}).get((request.req_id, group)) if live_window else None
     saved_pages = checkpoint[1] if checkpoint is not None else snapshots
     entries = []
-    for index in range(window.start if window is not None else 0, end):
+    for index in range(first or 0, end):
         if live_window:
             if mask is not None and index < len(mask) and not mask[index] and index not in saved_pages:
                 continue
@@ -166,9 +160,9 @@ def _save_entries(worker, request, view, group, hashes, snapshots, snapshot_scop
         # A transfer unit can contain several complete pages of this group.
         public_tokens = min(tokens, len(hashes) * size) // transfer_size * transfer_size
         snapshot_start = public_tokens // size
-    window = _continuation_window(worker, group, tokens, size, request) if reuses_buffer and not recurrent else None
-    if window is not None:
-        validate_window_endpoint(request, group, ids, window)
+    continuation_start = None
+    if reuses_buffer and not recurrent:
+        continuation_start = _continuation_window_start(worker, group, tokens, size, request)
 
     entries = []
     for index in range(start, end):
@@ -176,9 +170,9 @@ def _save_entries(worker, request, view, group, hashes, snapshots, snapshot_scop
             continue
         private = index >= len(hashes) or (snapshot_start is not None and index >= snapshot_start)
         masked = mask is not None and index < len(mask) and not mask[index]
-        if window is not None:
+        if continuation_start is not None:
             # Private suffix pages also have to be live at the save endpoint.
-            if (private or masked) and index < window.start:
+            if (private or masked) and index < continuation_start:
                 continue
         elif masked and not private:
             continue
@@ -288,12 +282,11 @@ def prepare_offload_sessions(
                     index = view.partial_block_index if slot is None else view.save_key_block_offset + slot
                     pages[index] = key
                 ids = request.block_ids_by_group[group]
-                window = _continuation_window(
+                first = _continuation_window_start(
                     worker, group, request.target_token_len, worker.grouped_block_size[group], request
                 )
-                first = window.start if window is not None else 0
                 checkpoint_pages = {
-                    index: key for index, key in pages.items() if first <= index < len(ids) and ids[index]
+                    index: key for index, key in pages.items() if (first or 0) <= index < len(ids) and ids[index]
                 }
                 pending[(request.req_id, group)] = (request.target_token_len, checkpoint_pages)
             put_slots.extend((view, key, slot, sum(worker.group_block_len[group])) for key, slot in saves)
