@@ -64,6 +64,34 @@ class TestReusePublicationFence(unittest.TestCase):
                         worker.prepare_layerwise_step(metadata)
                     self.assertEqual(calls, ["drain", *barriers, "prepare"])
 
+    def test_pcp_reader_receives_committed_window_checkpoint_before_loading(self):
+        checkpoint = {("request", 2): (8192, {252: "committed-private-key"})}
+        sharded = {("request", 3): (8192, {7: "local-shard"})}
+        workers = [module.LayerwiseKVPoolWorker.__new__(module.LayerwiseKVPoolWorker) for _ in range(2)]
+        for rank, worker in enumerate(workers):
+            worker.use_layerwise = worker.layerwise_offload = worker.block_key_hybrid = True
+            worker.use_kvpp = False
+            worker.tp_size = worker.dcp_size = 1
+            worker.pcp_size = 2
+            worker.pcp_rank = rank
+            worker.sharded_mamba_group_ids = {3}
+            worker._save_disabled = threading.Event()
+            worker.kv_recv_thread = None
+            worker._offload_active_pages = {**sharded, **(checkpoint if rank == 0 else {})}
+            with (
+                patch.object(worker, "_drain_deferred_last_save"),
+                patch.object(worker, "process_layer_data") as prepare,
+                patch.object(module, "get_pcp_group") as group,
+                patch.object(module, "reset_attention_gates"),
+            ):
+                broadcast = group.return_value.broadcast_object
+                broadcast.return_value = checkpoint
+                prepare.side_effect = lambda _: self.assertEqual(worker._offload_active_pages, {**checkpoint, **sharded})
+                worker.prepare_layerwise_step(module.AscendConnectorMetadata(set()))
+
+            broadcast.assert_called_once_with(checkpoint if rank == 0 else None, src=0)
+            prepare.assert_called_once()
+
     def test_failed_local_save_does_not_query(self):
         worker = module.LayerwiseKVPoolWorker.__new__(module.LayerwiseKVPoolWorker)
         worker.use_layerwise = True

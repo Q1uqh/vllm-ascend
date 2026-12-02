@@ -275,6 +275,7 @@ def prepare_offload_sessions(
                 and not worker.group_uses_align_state[group]
                 and request.can_save
                 and not request.is_last_chunk
+                and worker._is_layerwise_save_owner(group)
             ):
                 pages = {index: key for key, index in entries}
                 for key, slot in saves:
