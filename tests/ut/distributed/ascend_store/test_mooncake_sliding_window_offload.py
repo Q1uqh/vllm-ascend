@@ -91,7 +91,6 @@ def configuration():
             hf_text_config=NS(model_type="deepseek_v4"),
             get_num_layers=lambda parallel: 43,
             get_total_num_hidden_layers=lambda: 43,
-            enforce_eager=True,
         ),
         parallel_config=NS(pipeline_parallel_size=1, prefill_context_parallel_size=1, decode_context_parallel_size=1),
         cache_config=NS(prefix_cache_retention_interval=None, num_gpu_blocks_override=None),
