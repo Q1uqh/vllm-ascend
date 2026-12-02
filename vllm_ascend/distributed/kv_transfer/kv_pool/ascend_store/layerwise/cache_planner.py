@@ -14,7 +14,6 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec, KVCacheTensor
 
 from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import get_backend_class
-from vllm_ascend.models.deepseek_v4.cache_reuse import validate_dsv4_mooncake_offload_config
 
 from .layerwise_cache_layout import (
     LayerwiseCacheConfig,
@@ -324,7 +323,4 @@ def plan_layerwise_cache_reuse(
         getattr(spec, "store_on_host", False) for spec in planner.spec_by_entry.values()
     ):
         raise ValueError("Layerwise offload requires device-resident cache tensors.")
-    text_config = getattr(vllm_config.model_config, "hf_text_config", None)
-    if backend_name == "mooncake" and getattr(text_config, "model_type", None) == "deepseek_v4":
-        validate_dsv4_mooncake_offload_config(vllm_config)
     return layout

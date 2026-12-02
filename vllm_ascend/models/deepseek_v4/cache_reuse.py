@@ -26,9 +26,3 @@ def get_swa_save_layer_name(attn_layer_name: str, swa_cache_name: str) -> str:
     if layout is not None and swa_cache_name in layout.reused_cache_names:
         return swa_cache_name
     return attn_layer_name
-
-
-def validate_dsv4_mooncake_offload_config(config) -> None:
-    speculative = getattr(config, "speculative_config", None)
-    if speculative is not None and speculative.method not in ("mtp", "dspark"):
-        raise ValueError("DSV4 Mooncake transfer supports native MTP and DSpark speculation")
