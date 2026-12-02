@@ -47,9 +47,6 @@ def is_deepseek_v4_cache(groups_or_specs) -> bool:
 
 
 def validate_dsv4_mooncake_offload_config(config) -> None:
-    parallel = config.parallel_config
-    if parallel.pipeline_parallel_size != 1 or parallel.prefill_context_parallel_size != 1:
-        raise ValueError("DSV4 Mooncake KV offload requires PP=PCP=1")
     speculative = getattr(config, "speculative_config", None)
     if speculative is not None and speculative.method not in ("mtp", "dspark"):
         raise ValueError("DSV4 Mooncake transfer supports native MTP and DSpark speculation")
