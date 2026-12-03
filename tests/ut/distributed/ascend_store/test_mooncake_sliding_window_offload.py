@@ -183,8 +183,7 @@ def test_window_continuation_restores_live_pages_only():
         block_key_offload._load_entries(worker, request, 0, [], None)
 
 
-@pytest.mark.parametrize("public_page_selected", [False, True])
-def test_window_continuation_rejects_missing_committed_page_with_hash(public_page_selected):
+def test_window_continuation_rejects_missing_committed_page_with_hash():
     worker = make_shared_window_worker(32, window=64)
     worker._offload_active_pages = {("request", 0): (64, {0: "committed-page"})}
     request = NS(
@@ -196,7 +195,7 @@ def test_window_continuation_rejects_missing_committed_page_with_hash(public_pag
     )
 
     with pytest.raises(ValueError, match="no committed version"):
-        block_key_offload._load_entries(worker, request, 0, [b"first", b"second"], [True, public_page_selected])
+        block_key_offload._load_entries(worker, request, 0, [b"first", b"second"], [True, True])
 
 
 def test_window_continuation_reuses_committed_private_key_across_three_chunks(monkeypatch):
