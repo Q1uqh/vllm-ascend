@@ -14,6 +14,7 @@ import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise import (
     cache_planner,
     layerwise_cache_layout,
+    pool_worker,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes import block_key_offload
 from vllm_ascend.models.deepseek_v4 import cache_reuse
@@ -180,6 +181,77 @@ def test_window_continuation_restores_live_pages_only():
     worker._offload_active_pages[("request", 0)] = (128, {1: "stale"})
     with pytest.raises(ValueError, match="no committed version"):
         block_key_offload._load_entries(worker, request, 0, [], None)
+
+
+def test_window_continuation_rejects_missing_committed_page_with_hash():
+    worker = make_shared_window_worker(32, window=64)
+    worker._offload_active_pages = {("request", 0): (64, {0: "committed-page"})}
+    request = NS(
+        req_id="request",
+        target_token_len=96,
+        num_prompt_tokens=96,
+        block_ids_by_group=[[10, 11]],
+        load_spec=NS(can_load=True, layerwise_previous_step=True, kvpool_cached_tokens=64),
+    )
+
+    with pytest.raises(ValueError, match="no committed version"):
+        block_key_offload._load_entries(worker, request, 0, [b"first", b"second"], [True, True])
+
+
+def test_window_continuation_reuses_committed_private_key_across_three_chunks(monkeypatch):
+    open_puts = MagicMock()
+    monkeypatch.setattr(block_key_offload, "_open_puts", open_puts)
+    worker = make_shared_window_worker(32, window=64)
+    worker.cacheable_group_ids = [0]
+    worker.hash_block_size = 32
+    worker.group_block_len = [[64]]
+    worker.layerwise_offload = True
+    worker.layer_save_finished_events = [MagicMock()]
+    worker._layer_load_aborted = MagicMock()
+    worker._drain_attention_transfers = MagicMock()
+    worker._compute_reachable_load_masks = lambda *_: None
+    worker._open_layerwise_get_sessions = MagicMock()
+    worker._check_hybrid_load_errors = MagicMock()
+    request = NS(
+        req_id="request",
+        target_token_len=64,
+        num_prompt_tokens=128,
+        is_last_chunk=False,
+        save_start_token=0,
+        can_save=True,
+        block_ids_by_group=[[10, 11]],
+        store_masks=[[True, False]],
+        load_spec=None,
+        block_hashes=[b"first", b"second"],
+    )
+
+    block_key_offload.prepare_offload_sessions(worker, [request], "first")
+    first_keys = [key for _, key, _, _ in open_puts.call_args.args[1]]
+    old_private_key = "offload_v1:first:0:64:1"
+    assert first_keys == [b"first".hex(), old_private_key]
+    pool_worker.LayerwiseKVPoolWorker._wait_for_final_layer_save(worker, 1)
+
+    request.target_token_len = 96
+    request.save_start_token = 64
+    request.block_ids_by_group = [[10, 11, 12]]
+    request.store_masks = [[True, False, True]]
+    request.block_hashes = [b"first", b"second", b"third"]
+    request.load_spec = NS(can_load=True, layerwise_previous_step=True, kvpool_cached_tokens=64)
+    block_key_offload.prepare_offload_sessions(worker, [request], "second")
+    assert [key for _, key, _, _ in open_puts.call_args.args[1]] == [b"third".hex()]
+    assert worker._offload_active_pages[("request", 0)][0] == 64
+    pool_worker.LayerwiseKVPoolWorker._wait_for_final_layer_save(worker, 1)
+
+    request.target_token_len = 128
+    request.is_last_chunk = True
+    request.can_save = False
+    request.load_spec.kvpool_cached_tokens = 96
+    block_key_offload.prepare_offload_sessions(worker, [request], "third")
+    slots = worker._open_layerwise_get_sessions.call_args.args[0]
+    assert [(key, block_id, index) for _, key, block_id, index in slots] == [
+        (old_private_key, 11, 1),
+        (b"third".hex(), 12, 2),
+    ]
 
 
 def test_pcp_replica_plans_same_checkpoint_without_puts(monkeypatch):
