@@ -81,7 +81,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import
 # readers rely on, and deferring widens the window in which a subsequent
 # request can observe a partially published prefix.
 if TYPE_CHECKING:
-    from .planes.block_key_offload import BlockKeySnapshot
+    from .planes.block_key_offload import BlockKeyGroupSnapshots
 
 
 _LW_DEFER_LAST_SAVE = os.environ.get("VLLM_ASCEND_LW_DEFER_LAST_SAVE", "0") == "1"
@@ -124,7 +124,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         # Request ID -> cache group ID -> request block index -> private pool key.
         self._snapshot_keys: dict[str, dict[int, dict[int, str]]] = {}
         self._snapshot_batch_id: str | None = None
-        self._block_key_snapshots: dict[str, dict[int, dict[int, BlockKeySnapshot]]] = {}
+        self._block_key_snapshots: dict[str, dict[int, BlockKeyGroupSnapshots]] = {}
+        self._pending_block_key_snapshots: dict[str, dict[int, BlockKeyGroupSnapshots]] = {}
         super()._init_kv_transfer_config(vllm_config, extra_config, use_layerwise, kv_cache_config)
         self.block_key_hybrid = self.use_block_key_layerwise and self.use_hybrid
         self._dspark_draft_layer_names = set(getattr(kv_cache_config, "dspark_draft_layer_names", ()))
@@ -623,10 +624,9 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         return
 
     def get_finished(self, finished_req_ids: set[str], meta: AscendConnectorMetadata) -> tuple[set[str], set[str]]:
-        if self._snapshot_keys or self._block_key_snapshots:
+        if self._snapshot_keys:
             for req_id in finished_req_ids | meta.preempted_req_ids:
                 self._snapshot_keys.pop(req_id, None)
-                self._block_key_snapshots.pop(req_id, None)
         if self._step_load_keys:
             if self.kv_recv_thread is not None:
                 self._drain_attention_transfers(full=True)
@@ -941,10 +941,9 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
     def _release_layerwise_requests_terminal(self, req_ids: set[str]) -> None:
         with self._load_session_lock:
             self._end_layerwise_load_keys(self._layerwise_session_tracker.release_terminal(req_ids))
-        for name in ("_offload_active_pages", "_offload_pending_pages"):
-            checkpoints = getattr(self, name, {})
-            for identity in [identity for identity in checkpoints if identity[0] in req_ids]:
-                del checkpoints[identity]
+        for req_id in req_ids:
+            self._block_key_snapshots.pop(req_id, None)
+            self._pending_block_key_snapshots.pop(req_id, None)
 
     def _release_failed_layerwise_get_attempts(self, request_ids_by_key: dict[str, set[str]]) -> None:
         with self._load_session_lock:
@@ -1907,9 +1906,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             self._check_hybrid_load_errors()
         for event in save_finished_events[:num_local]:
             event.clear()
-        pending = getattr(self, "_offload_pending_pages", None)
+        pending = getattr(self, "_pending_block_key_snapshots", None)
         if pending:
-            if not hasattr(self, "_offload_active_pages"):
-                self._offload_active_pages = {}
-            self._offload_active_pages.update(pending)
+            self._block_key_snapshots.update(pending)
             pending.clear()

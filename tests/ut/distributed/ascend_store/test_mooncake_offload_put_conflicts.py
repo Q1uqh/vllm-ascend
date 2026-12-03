@@ -8,6 +8,7 @@ import pytest
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 
 # isort: split
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise import pool_worker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes import block_key_offload
 
 
@@ -68,6 +69,8 @@ def test_window_continuation_keeps_public_key_after_conflict(put_worker):
         group_block_len=[[128]],
         kv_cache_config=NS(kv_cache_groups=[NS(kv_cache_spec=NS(num_retained_tokens=127))]),
     )
+    worker._apply_sliding_window_masks = pool_worker.LayerwiseKVPoolWorker._apply_sliding_window_masks.__get__(worker)
+    worker._validate_window_endpoint = pool_worker.LayerwiseKVPoolWorker._validate_window_endpoint
     request = NS(
         req_id="r",
         layerwise_request_id="inc",
@@ -84,9 +87,9 @@ def test_window_continuation_keeps_public_key_after_conflict(put_worker):
     groups = block_key_offload.prepare_offload_sessions(worker, [request], "batch")
     worker.m_store.batch_put_start.assert_called_once_with(["61"], [128])
     assert groups[0][0].save_block_keys == []
-    assert worker._block_key_snapshots == {"r": {0: {}}}
-    assert worker._offload_pending_pages == {("r", 0): (128, {0: "61"})}
-    worker._offload_active_pages = worker._offload_pending_pages
+    assert worker._block_key_snapshots == {}
+    assert worker._pending_block_key_snapshots == {"r": {0: block_key_offload.BlockKeyWindowSnapshot(128, {0: "61"})}}
+    worker._block_key_snapshots.update(worker._pending_block_key_snapshots)
 
     request.target_token_len = 256
     request.load_spec = NS(can_load=True, layerwise_previous_step=True, kvpool_cached_tokens=128)
