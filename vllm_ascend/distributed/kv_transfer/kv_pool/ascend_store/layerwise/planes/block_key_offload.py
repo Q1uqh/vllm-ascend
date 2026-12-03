@@ -68,12 +68,6 @@ def _continuation_window(worker, group, endpoint, page_tokens, request) -> slice
     return sliding_window_pages(endpoint, retained_tokens, page_tokens)
 
 
-def _window_mask(worker, request, group, size, ids, window):
-    masks = [None] * (group + 1)
-    worker._apply_sliding_window_masks(request, [(group, size, ids, window)], masks, include_checkpoint=False)
-    return masks[group]
-
-
 def _load_entries(worker, request, group, hashes, mask):
     spec = request.load_spec
     if spec is None or not spec.can_load:
@@ -97,11 +91,12 @@ def _load_entries(worker, request, group, hashes, mask):
 
     live_window = running and _num_retained_tokens(worker, group) is not None
     window = _continuation_window(worker, group, tokens, size, request) if live_window else None
-    required = _window_mask(worker, request, group, size, ids, window) if window is not None else None
+    checkpoint = getattr(worker, "_offload_active_pages", {}).get((request.req_id, group)) if live_window else None
+    saved_pages = checkpoint[1] if checkpoint is not None else snapshots
     entries = []
     for index in range(window.start if window is not None else 0, end):
-        if required is not None:
-            if not required[index]:
+        if live_window:
+            if mask is not None and index < len(mask) and not mask[index] and index not in saved_pages:
                 continue
         elif index not in snapshots and not selected(mask, index):
             continue
@@ -109,11 +104,13 @@ def _load_entries(worker, request, group, hashes, mask):
             if live_window:
                 continue
             raise ValueError("Mooncake offload restore selected a null block")
+        if checkpoint is not None:
+            endpoint, pages = checkpoint
+            if endpoint != tokens or index not in pages:
+                raise ValueError("Mooncake offload has no committed version for a live continuation page")
+            entries.append((pages[index], index))
+            continue
         snapshot = snapshots.get(index)
-        if live_window and snapshot is not None:
-            page_end = (index + 1) * size
-            if (page_end > tokens and snapshot.endpoint != tokens) or snapshot.endpoint < min(tokens, page_end):
-                snapshot = None
         if snapshot is None:
             if index >= min(tokens // size, len(hashes)):
                 raise ValueError("Mooncake offload restore has no exact snapshot identity")
@@ -160,38 +157,30 @@ def _save_entries(worker, request, view, group, hashes, snapshots, snapshot_scop
     if end > len(ids) or (partial is not None and (partial >= len(ids) or ids[partial] == 0)):
         raise ValueError("Mooncake offload save has no allocated checkpoint or block")
     mask = request.store_masks[group] if request.store_masks is not None else None
-    sliding_window_group = not recurrent and _num_retained_tokens(worker, group) is not None
-    window = _continuation_window(worker, group, tokens, size, request) if sliding_window_group else None
-    required = _window_mask(worker, request, group, size, ids, window) if window is not None else None
     snapshot_start = None
     transfer_size = getattr(worker, "cache_transfer_granularity", size)
-    if not sliding_window_group and not recurrent and size < transfer_size:
+    if not recurrent and size < transfer_size:
         # A transfer unit can contain several complete pages of this group.
         public_tokens = min(tokens, len(hashes) * size) // transfer_size * transfer_size
         snapshot_start = public_tokens // size
-    if window is not None:
-        for index in list(snapshots):
-            if index < window.start:
-                del snapshots[index]
+    window = _continuation_window(worker, group, tokens, size, request) if reuses_buffer and not recurrent else None
+
     entries = []
     for index in range(start, end):
         if ids[index] == 0:
             continue
         private = index >= len(hashes) or (snapshot_start is not None and index >= snapshot_start)
         masked = mask is not None and index < len(mask) and not mask[index]
-        if required is not None:
-            if (private or masked) and not required[index]:
+        if window is not None:
+            # Private suffix pages also have to be live at the save endpoint.
+            if (private or masked) and index < window.start:
                 continue
-        else:
-            if masked and not private:
-                continue
-            private = private or masked
+        elif masked and not private:
+            continue
+        private = private or masked
         if not private:
             key = worker._make_layerwise_full_key(group, block_hash_to_str(hashes[index]))
-            # A complete old private snapshot remains usable until the public write finishes.
-            old = snapshots.get(index)
-            if not sliding_window_group or (old is not None and old.endpoint < (index + 1) * size):
-                snapshots.pop(index, None)
+            snapshots.pop(index, None)
         else:
             snapshot = snapshots[index] = _make_snapshot(worker, group, index, tokens, snapshot_scope)
             key = snapshot.key
@@ -211,7 +200,6 @@ def _open_puts(worker, slots):
             raise ValueError("Mooncake offload key has inconsistent object sizes")
         sizes[key] = size
     started = set()
-    conflicts = set()
 
     try:
         missing = worker._filter_pool_existing_keys(list(sizes))
@@ -221,7 +209,6 @@ def _open_puts(worker, slots):
             )
             opened = {key for key, code in zip(batch, codes, strict=True) if code == 0}
             started.update(opened)
-            conflicts.update(key for key, code in zip(batch, codes, strict=True) if code == _OBJECT_ALREADY_EXISTS)
             with worker._put_started_keys_lock:
                 worker._put_started_keys.update(opened)
             rejected = [key for key, code in zip(batch, codes, strict=True) if code not in (0, _OBJECT_ALREADY_EXISTS)]
@@ -238,7 +225,6 @@ def _open_puts(worker, slots):
                 view.save_last_block_key = key
             else:
                 view.save_block_keys[slot] = key
-    return conflicts
 
 
 def prepare_offload_sessions(
@@ -251,7 +237,7 @@ def prepare_offload_sessions(
     groups: dict[int, list[ReqMeta]] = {group: [] for group in worker.cacheable_group_ids}
     get_slots = []
     put_slots: list[tuple[ReqMeta, str, int | None, int]] = []
-    public_replacements = []
+    pending = {}
     next_snapshots: dict[str, dict[int, dict[int, BlockKeySnapshot]]] = {}
     for request_index, request in enumerate(requests):
         assert snapshot_batch_id is not None
@@ -285,25 +271,35 @@ def prepare_offload_sessions(
                 get_slots.append((view, key, request.block_ids_by_group[group][index], index))
             group_snapshots = snapshots.setdefault(group, previous.get(group, {}).copy())
             saves = _save_entries(worker, request, view, group, hashes, group_snapshots, snapshot_scope)
+            # Replicas track the same logical checkpoint even when only the owner writes.
+            if (
+                has_live_window
+                and not worker.group_uses_align_state[group]
+                and request.can_save
+                and not request.is_last_chunk
+            ):
+                pages = {index: key for key, index in entries}
+                for key, slot in saves:
+                    index = view.partial_block_index if slot is None else view.save_key_block_offset + slot
+                    pages[index] = key
+                ids = request.block_ids_by_group[group]
+                window = _continuation_window(
+                    worker, group, request.target_token_len, worker.grouped_block_size[group], request
+                )
+                first = window.start if window is not None else 0
+                checkpoint_pages = {
+                    index: key for index, key in pages.items() if first <= index < len(ids) and ids[index]
+                }
+                pending[(request.req_id, group)] = (request.target_token_len, checkpoint_pages)
             if saves and worker._is_layerwise_save_owner(group):
                 size_bytes = sum(worker.group_block_len[group])
                 put_slots.extend((view, key, slot, size_bytes) for key, slot in saves)
-                for key, slot in saves:
-                    if slot is None:
-                        continue
-                    index = view.save_key_block_offset + slot
-                    old = group_snapshots.get(index)
-                    if old is not None and old.key != key:
-                        public_replacements.append((group_snapshots, index, key))
             groups[group].append(view)
     try:
         worker._open_layerwise_get_sessions(get_slots)
         worker._check_hybrid_load_errors()
-        conflicts = _open_puts(worker, put_slots)
-        for snapshots, index, key in public_replacements:
-            if key not in conflicts:
-                del snapshots[index]
-        worker._pending_block_key_snapshots = next_snapshots
+        _open_puts(worker, put_slots)
+        worker._offload_pending_pages = pending
         for views in groups.values():
             for view in views:
                 if not any(view.save_block_keys):
@@ -312,4 +308,5 @@ def prepare_offload_sessions(
         worker._layer_load_aborted.set()
         worker._data_plane.finish_sessions()
         raise
+    worker._block_key_snapshots.update(next_snapshots)
     return groups
