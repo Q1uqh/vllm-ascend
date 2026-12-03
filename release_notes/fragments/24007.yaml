@@ -3,6 +3,6 @@ entries:
   - category: feature
     model: DeepSeek-V4-Flash
     text: >-
-      Added layerwise Mooncake D2D handoff alongside Store temporal KV offload.
-      Complete history pages can be sent across prefill chunks, while window and
-      circular-state caches are sent in the final chunk.
+      Added Mooncake Store layerwise KV offload for DeepSeek-V4-Flash sliding-window
+      caches during chunked prefill. This can be used with layerwise D2D KV handoff
+      in prefill/decode disaggregated deployments.
