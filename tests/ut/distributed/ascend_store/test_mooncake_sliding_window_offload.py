@@ -306,17 +306,18 @@ def test_prefill_uses_same_window_for_save_and_continuation(method):
     assert window(worker, 0, 114688, 2, resumed) == (None if method else slice(57340, 57344))
 
 
-def test_window_saves_hashed_page_beyond_transfer_boundary_as_public():
+@pytest.mark.parametrize("in_prefill", [True, False])
+def test_window_saves_hashed_page_beyond_transfer_boundary_as_public(in_prefill):
     worker = make_shared_window_worker(32, window=128, transfer_granularity=4096)
     request = NS(
         req_id="request",
         layerwise_request_id="incarnation",
         target_token_len=8224,
-        num_prompt_tokens=17192,
+        num_prompt_tokens=17192 if in_prefill else 8192,
         save_start_token=0,
         can_save=True,
         block_ids_by_group=[[0] * 251 + [320, 321, 322, 323, 324, 325]],
-        store_masks=[[False] * 255 + [True, False]],
+        store_masks=[[False] * 255 + [True, not in_prefill]],
         load_spec=None,
     )
     hashes = [index.to_bytes(2, "big") for index in range(257)]
@@ -325,7 +326,7 @@ def test_window_saves_hashed_page_beyond_transfer_boundary_as_public():
     saved = block_key_offload._save_entries(worker, request, view, 0, hashes, snapshots, "incarnation")
     assert view.partial_block_index is None
     assert not snapshots
-    assert saved == [(hashes[index].hex(), index) for index in range(253, 257)]
+    assert saved == [(hashes[index].hex(), index) for index in range(253 if in_prefill else 255, 257)]
 
     request.target_token_len = 16384
     request.load_spec = NS(can_load=True, layerwise_previous_step=True, kvpool_cached_tokens=8224)

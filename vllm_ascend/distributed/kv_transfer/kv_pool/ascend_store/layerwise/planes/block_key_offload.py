@@ -160,11 +160,12 @@ def _save_entries(worker, request, view, group, hashes, snapshots, snapshot_scop
     if end > len(ids) or (partial is not None and (partial >= len(ids) or ids[partial] == 0)):
         raise ValueError("Mooncake offload save has no allocated checkpoint or block")
     mask = request.store_masks[group] if request.store_masks is not None else None
-    window = _continuation_window(worker, group, tokens, size, request) if reuses_buffer and not recurrent else None
+    sliding_window_group = not recurrent and _num_retained_tokens(worker, group) is not None
+    window = _continuation_window(worker, group, tokens, size, request) if sliding_window_group else None
     required = _window_mask(worker, request, group, size, ids, window) if window is not None else None
     snapshot_start = None
     transfer_size = getattr(worker, "cache_transfer_granularity", size)
-    if required is None and not recurrent and size < transfer_size:
+    if not sliding_window_group and not recurrent and size < transfer_size:
         # A transfer unit can contain several complete pages of this group.
         public_tokens = min(tokens, len(hashes) * size) // transfer_size * transfer_size
         snapshot_start = public_tokens // size
@@ -189,7 +190,7 @@ def _save_entries(worker, request, view, group, hashes, snapshots, snapshot_scop
             key = worker._make_layerwise_full_key(group, block_hash_to_str(hashes[index]))
             # A complete old private snapshot remains usable until the public write finishes.
             old = snapshots.get(index)
-            if required is None or (old is not None and old.endpoint < (index + 1) * size):
+            if not sliding_window_group or (old is not None and old.endpoint < (index + 1) * size):
                 snapshots.pop(index, None)
         else:
             snapshot = snapshots[index] = _make_snapshot(worker, group, index, tokens, snapshot_scope)
