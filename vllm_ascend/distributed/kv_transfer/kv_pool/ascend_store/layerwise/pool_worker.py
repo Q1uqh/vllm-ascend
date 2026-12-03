@@ -1185,7 +1185,6 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         if (window.start < window.stop or private_tail) and (window.stop > len(ids) or ids[window.stop - 1] == 0):
             raise ValueError(f"Window endpoint has no allocated page: request={request.req_id} group={group}")
 
-
     def _apply_sliding_window_masks(
         self,
         request: ReqMeta,

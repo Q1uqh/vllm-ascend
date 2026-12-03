@@ -260,7 +260,7 @@ def test_pcp_replica_plans_same_checkpoint_without_puts(monkeypatch):
 
     for owner, block_ids in ((True, [10, 11]), (False, [20, 21])):
         worker = make_shared_window_worker(32, window=64)
-        worker._is_layerwise_save_owner = lambda group: owner
+        worker._is_layerwise_save_owner = lambda group, owner=owner: owner
         worker.cacheable_group_ids = [0]
         worker.hash_block_size = 32
         worker.group_block_len = [[64]]
