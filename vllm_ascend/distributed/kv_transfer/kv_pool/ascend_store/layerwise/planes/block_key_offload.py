@@ -96,8 +96,10 @@ def _load_entries(worker, request, group, hashes, mask):
     entries = []
     for index in range(window.start if window is not None else 0, end):
         if live_window:
-            if mask is not None and index < len(mask) and not mask[index] and index not in saved_pages:
-                continue
+            # An active continuation window requires every allocated page in its range.
+            if window is None or checkpoint is None:
+                if mask is not None and index < len(mask) and not mask[index] and index not in saved_pages:
+                    continue
         elif index not in snapshots and not selected(mask, index):
             continue
         if ids[index] == 0:
