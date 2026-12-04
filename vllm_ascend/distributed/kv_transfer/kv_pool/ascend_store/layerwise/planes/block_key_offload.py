@@ -199,21 +199,22 @@ def _open_puts(worker, slots):
         if key in sizes and sizes[key] != size:
             raise ValueError("Mooncake offload key has inconsistent object sizes")
         sizes[key] = size
+    missing = worker._filter_pool_existing_keys(list(sizes))
+    if not missing:
+        return
     started = set()
-
     try:
-        missing = worker._filter_pool_existing_keys(list(sizes))
-        for batch in worker._layerwise_key_batches(missing):
-            codes = require_aligned_batch_results(
-                "batch_put_start", batch, worker.m_store.batch_put_start(batch, [sizes[key] for key in batch])
-            )
-            opened = {key for key, code in zip(batch, codes, strict=True) if code == 0}
-            started.update(opened)
-            with worker._put_started_keys_lock:
-                worker._put_started_keys.update(opened)
-            rejected = [key for key, code in zip(batch, codes, strict=True) if code not in (0, _OBJECT_ALREADY_EXISTS)]
-            if rejected and worker._filter_pool_existing_keys(rejected):
-                raise RuntimeError("Mooncake offload could not open a required PUT session")
+        codes = require_aligned_batch_results(
+            "batch_put_start", missing, worker.m_store.batch_put_start(missing, [sizes[key] for key in missing])
+        )
+        started = {key for key, code in zip(missing, codes, strict=True) if code == 0}
+        with worker._put_started_keys_lock:
+            worker._put_started_keys.update(started)
+        # Like the layerwise path, leave an existing PUT to its owner.
+        # The competing writer may still be in flight during an existence probe.
+        rejected = [key for key, code in zip(missing, codes, strict=True) if code not in (0, _OBJECT_ALREADY_EXISTS)]
+        if rejected and worker._filter_pool_existing_keys(rejected):
+            raise RuntimeError("Mooncake offload could not open a required PUT session")
     except Exception:
         worker._queue_layerwise_revoke_keys(list(started))
         raise
