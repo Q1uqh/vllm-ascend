@@ -331,7 +331,7 @@ def test_aligned_prefill_saves_live_window_outside_public_store_mask():
         load_spec=None,
     )
     hashes = [index.to_bytes(2, "big") for index in range(256)]
-    snapshots = {}
+    snapshots: dict[int, block_key_offload.BlockKeySnapshot] = {}
     view = NS()
     saved = block_key_offload._save_entries(worker, request, view, 0, hashes, snapshots, "incarnation")
     assert view.partial_block_index is None
@@ -369,11 +369,13 @@ def test_window_save_bounds_private_suffix_at_clamp_and_final_chunk(last_chunk):
         ),
     )
     hashes = [index.to_bytes(2, "big") for index in range(hit_pages + 1)]
-    snapshots = {}
+    snapshots: dict[int, block_key_offload.BlockKeySnapshot] = {}
     view = NS()
     saved = block_key_offload._save_entries(worker, request, view, 0, hashes, snapshots, "scope")
 
-    expected_public = [] if not last_chunk else [(key.hex(), index) for index, key in enumerate(hashes[:hit_pages])]
+    expected_public: list[tuple[str, int | None]] = (
+        [(key.hex(), index) for index, key in enumerate(hashes[:hit_pages])] if last_chunk else []
+    )
     assert view.save_key_block_offset == (0 if last_chunk else hit_pages)
     assert view.partial_block_index == complete_pages
     assert set(snapshots) == set(range(first_live_page, complete_pages + 1))

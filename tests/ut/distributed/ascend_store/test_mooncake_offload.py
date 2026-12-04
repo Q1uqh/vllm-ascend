@@ -636,7 +636,7 @@ def test_transfer_suffix_snapshots_match_next_step_keys(endpoint, size, hash_lag
             layerwise_snapshot_end_token=endpoint,
         ),
     )
-    snapshots = {}
+    snapshots: dict[int, block_key_offload.BlockKeySnapshot] = {}
     saved = block_key_offload._save_entries(worker, request, SimpleNamespace(), 0, hashes, snapshots, "incarnation")
     worker._block_key_snapshots = {request.req_id: {0: snapshots}}
     expected = [(key, total - 1 if slot is None else slot) for key, slot in saved]
