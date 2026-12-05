@@ -180,7 +180,7 @@ def _save_entries(worker, request, view, group, hashes, snapshots, snapshot_scop
     if partial is not None:
         snapshot = snapshots[partial] = _make_snapshot(worker, group, partial, tokens, snapshot_scope)
         entries.append((snapshot.key, None))
-    return entries
+    return entries if worker._is_layerwise_save_owner(group) else []
 
 
 def _open_puts(worker, slots):
@@ -263,9 +263,7 @@ def prepare_offload_sessions(
                 get_slots.append((view, key, request.block_ids_by_group[group][index], index))
             group_snapshots = snapshots.setdefault(group, previous.get(group, {}).copy())
             saves = _save_entries(worker, request, view, group, hashes, group_snapshots, snapshot_scope)
-            if saves and worker._is_layerwise_save_owner(group):
-                size_bytes = sum(worker.group_block_len[group])
-                put_slots.extend((view, key, slot, size_bytes) for key, slot in saves)
+            put_slots.extend((view, key, slot, sum(worker.group_block_len[group])) for key, slot in saves)
             groups[group].append(view)
     try:
         worker._open_layerwise_get_sessions(get_slots)
