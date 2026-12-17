@@ -36,7 +36,7 @@ from vllm_ascend.core.kv_cache_compat import (
     SlidingWindowMLASpec,
     SlidingWindowSpec,
 )
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec, is_circular_kv_cache_spec
+from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
@@ -49,6 +49,8 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     align_swa_blocks,
     ensure_zmq_recv,
     ensure_zmq_send,
+    get_spec_dcp_rank,
+    get_spec_dcp_size,
     worker_rank_to_dcp_rank,
     zmq_ctx,
 )
@@ -564,22 +566,10 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         self, layer_name: str, remote: MooncakeTransferMetadataGroups, rank: WorkerRank
     ) -> tuple[int, int]:
         """Resolve each peer's sequence sharding independently for this cache."""
-        if self.dcp_size == remote.dcp_size == 1:
-            return 1, 1
         spec = self.kv_cache_specs[self.layer_name_to_spec_index[layer_name]]
         pp = remote.metadata_by_pp_rank[rank[0]]
         index = pp.layer_name_to_index[layer_name]
-        local_size = self.dcp_size if spec.dcp_sharded else 1
-        remote_size = remote.dcp_size if pp.dcp_sharded[index] else 1
-        if is_circular_kv_cache_spec(spec):
-            return 1, 1
-        if isinstance(spec, AscendSFAIndexerCacheSpec):
-            # Packed indexer pages already contain all DCP sequence pieces.
-            if spec.sfa_dcp_replicated_indexer_size > 1:
-                local_size = 1
-            if pp.indexer_replication_sizes[index] > 1:
-                remote_size = 1
-        return local_size, remote_size
+        return get_spec_dcp_size(spec, self.dcp_size), pp.layer_dcp_sizes[index]
 
     def _get_transfer_partitions(
         self, remote: MooncakeTransferMetadataGroups, rank: WorkerRank
@@ -693,9 +683,9 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             remote = np.asarray(remote_blocks[first:last], dtype=np.uint64)
             local_inner = remote_inner = 0
         else:
-            index = np.arange(first, last, dtype=np.int64)
+            index: npt.NDArray[np.int64] = np.arange(first, last, dtype=np.int64)
             indices = []
-            owned = np.ones(index.size, dtype=bool)
+            owned: npt.NDArray[np.bool_] = np.ones(index.size, dtype=bool)
             for size, rank, interleave in (local_dcp, remote_dcp):
                 if size == 1:
                     indices.append(index)
@@ -780,7 +770,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             remote_scale = pp.block_size_scales[remote_index][0]
             if local_scale != remote_scale:
                 raise ValueError("Circular Push requires equal P/D physical block counts")
-            offsets = np.arange(local_scale, dtype=np.uint64)
+            offsets: npt.NDArray[np.uint64] = np.arange(local_scale, dtype=np.uint64)
             local_ids = np.uint64(local_blocks[0] * local_scale) + offsets
             remote_ids = np.uint64(remote_blocks[0] * remote_scale) + offsets
         elif isinstance(spec, SlidingWindowSpec):
@@ -833,7 +823,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             local_dcp_size, remote_dcp_size = self._get_layer_dcp_sizes(
                 layer_name, remote, tuple(params["consumer_rank"])
             )
-            local_dcp_rank = self.dcp_rank if local_dcp_size > 1 else 0
+            local_dcp_rank = get_spec_dcp_rank(spec, self.dcp_rank, self.tp_rank) if local_dcp_size > 1 else 0
             _, remote_pcp_rank, remote_tp_rank = params["consumer_rank"]
             remote_worker_rank = remote_tp_rank * remote.pcp_size + remote_pcp_rank
             remote_dcp_rank = worker_rank_to_dcp_rank(remote_worker_rank, remote.pcp_size, remote_dcp_size)
@@ -924,6 +914,8 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             return local_offsets + src_base, remote_offsets + dst_base, lengths
         # Write into the final batch arrays instead of allocating per-request
         # addresses and then copying them again during concatenation.
+        src: npt.NDArray[np.uint64]
+        dst: npt.NDArray[np.uint64]
         src, dst, lengths = (np.empty(num_ranges, dtype=np.uint64) for _ in range(3))
         start = 0
         for src_base, dst_base, local_offsets, remote_offsets, sizes in ranges:

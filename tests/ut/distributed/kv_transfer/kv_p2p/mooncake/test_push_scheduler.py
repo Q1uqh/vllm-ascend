@@ -42,6 +42,7 @@ def workers():
             cp_kv_cache_interleave_size=16,
             num_blocks=8,
             layer_names=[f"layer.{pp}"],
+            layer_dcp_sizes=[1],
             layer_block_sizes=[16],
             group_indices=[0],
             kv_caches_base_addr=[[4096 + pp * 1024 + pcp * 256 + tp * 128]],
@@ -96,6 +97,38 @@ def metaserver(monkeypatch):
         return MooncakeMetaserverClient()
 
     return create
+
+
+@pytest.mark.parametrize("tp", [2, 4])
+@pytest.mark.parametrize("split", [False, True])
+def test_push_publishes_only_decode_logical_prompt_blocks(scheduler, tp, split):
+    import torch
+
+    from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+
+    block_size = 128 * tp
+    common = dict(num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
+    main = FullAttentionSpec(block_size=block_size, **common)
+    index = AscendSFAIndexerCacheSpec(block_size=block_size * (2 if split else 1), indexer_cp_size=tp, **common)
+    scheduler.dcp_size = 1
+    scheduler.group_block_size = [main.block_size, index.block_size] if split else [block_size]
+    scheduler.group_unique_specs = [[main], [index]] if split else [[main, index]]
+    blocks = ([7, 4, 9, 5], [13, 11, 12, 10]) if split else ([7, 4, 9, 5],)
+    scheduler.metaserver_client = Mock()
+    request = SimpleNamespace(
+        request_id="mixed-abcdefghi",
+        num_prompt_tokens=2 * block_size + 73,
+        kv_transfer_params=dict(
+            do_remote_prefill=True, num_computed_tokens=block_size, metaserver="http://proxy/v1/metaserver"
+        ),
+    )
+    scheduler.update_state_after_alloc(request, SimpleNamespace(get_block_ids=lambda: blocks), block_size + 72)
+    sent = scheduler.metaserver_client.submit.call_args.args[2]
+    assert sent["remote_block_ids"] == (((7, 4, 9), (13, 11)) if split else ((7, 4, 9),))
+    assert sent["remote_block_size"] == scheduler.group_block_size
+    assert sent["remote_dcp_size"] == 1
+    assert sent["remote_num_computed_tokens"] == block_size
+    assert sent["remote_num_external_tokens"] == block_size + 72
 
 
 def query(thread, message):
@@ -352,7 +385,9 @@ def test_metaserver_dispatch_is_concurrent_and_snapshots_blocks(scheduler, exter
         message = json.loads(http_request.content)
         messages.append(message)
         entered[int(message["request_id"].rsplit("-", 1)[1])].set()
-        await asyncio.wait_for(release.wait(), timeout=3)
+        # The first request may wait for 511 more submissions on a busy runner.
+        # The test bounds the wait for entry below and releases all handlers in finally.
+        await release.wait()
         return httpx.Response(200, json={"status": "ok"})
 
     scheduler.metaserver_client = metaserver(handle)
@@ -376,6 +411,7 @@ def test_metaserver_dispatch_is_concurrent_and_snapshots_blocks(scheduler, exter
         # All HTTP calls are waiting, while scheduler metadata can still progress.
         output = SimpleNamespace()
         meta = scheduler.build_connector_meta(output)
+        assert not meta.push_failed_requests
         assert len(meta.push_requests) == (num_requests if external_tokens else 0)
         assert {message["request_id"] for message in messages} == {f"cmpl-parent-{i}" for i in range(num_requests)}
         for message in messages:
