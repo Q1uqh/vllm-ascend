@@ -141,6 +141,34 @@ def validate_pp_groups(
         )
 
 
+def glm54_window_groups(config: KVCacheConfig) -> frozenset[int]:
+    groups = getattr(config, "kv_cache_groups", ())
+    if not groups or not getattr(groups[0], "source_layers", None):
+        return frozenset()
+    from vllm_ascend.models.glm54.cache_config import Glm54CacheGroup
+
+    if not isinstance(groups[0], Glm54CacheGroup):
+        return frozenset()
+    return frozenset(i for i, group in enumerate(groups) if issubclass(group.manager_cls, SlidingWindowManager))
+
+
+def supports_glm54_cp(config: Any, plan: KVCacheConfig, sizes: list[int]) -> bool:
+    parallel = config.parallel_config
+    transfer = getattr(config, "kv_transfer_config", None)
+    dcp = parallel.decode_context_parallel_size
+    groups = plan.kv_cache_groups
+    return (
+        parallel.tensor_parallel_size == parallel.pipeline_parallel_size == 1
+        and parallel.prefill_context_parallel_size == dcp > 1
+        and getattr(transfer, "kv_role", None) == "kv_producer"
+        and transfer.kv_connector_extra_config.get("layerwise_num_shared_buffers") is None
+        and len(groups) == len(sizes) >= 2
+        and glm54_window_groups(plan) == set(range(1, len(groups)))
+        and all(group.dcp_sharded == (i == 0) for i, group in enumerate(groups))
+        and list(sizes) == [sizes[1] * dcp] + [sizes[1]] * (len(groups) - 1)
+    )
+
+
 def validate_dcp_groups(kv_cache_config: KVCacheConfig) -> None:
     """Reject cache groups that cannot be sharded across DCP ranks."""
     groups: Sequence[KVCacheGroup] = kv_cache_config.kv_cache_groups

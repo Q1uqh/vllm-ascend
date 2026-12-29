@@ -74,6 +74,16 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         self.layerwise_offload = self.use_layerwise and get_layerwise_reuse_backing_bytes(kv_cache_config) is not None
         self._prefetched_external_hit: tuple[Request, StoreLookupResult | None] | None = None
         self.block_key_hybrid = self.use_block_key_layerwise and self.use_hybrid
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_layerwise import (
+            glm54_window_groups,
+        )
+
+        self._use_resident_glm54_prefix = (
+            self.block_key_hybrid
+            and not self.layerwise_offload
+            and vllm_config.kv_transfer_config.kv_role == "kv_producer"
+            and bool(glm54_window_groups(kv_cache_config))
+        )
         self.layerwise_keys = (
             self.layerwise_backend.bind_layerwise_keys(
                 vllm_config=vllm_config,
@@ -394,7 +404,9 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         num_computed_tokens: int,
     ) -> int:
         if self.block_key_hybrid:
-            return self._lookup_layerwise_with_coordinator(request, token_len)
+            # Only the suffix beyond the local GLM prefix needs pool objects.
+            local_tokens = num_computed_tokens if self._use_resident_glm54_prefix else 0
+            return self._lookup_layerwise_with_coordinator(request, token_len, local_tokens)
         return self._lookup_block_key_contiguous(request, token_len, num_computed_tokens)
 
     def _lookup_layerwise_with_coordinator(

@@ -1148,6 +1148,8 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
         pcp_size = max(1, self.pcp_size)
         if self.use_kvpp or group_id in self.sharded_mamba_group_ids:
             return 1
+        if self.dcp_size > 1 and getattr(self, "glm54_window_groups", None):
+            return pcp_size if group_id in self.glm54_window_groups else 1
         align_state = group_id < len(self.group_uses_align_state) and self.group_uses_align_state[group_id]
         if self.dcp_size > 1:
             # Share the write-ownership mapping with the sending thread so

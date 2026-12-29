@@ -52,6 +52,15 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
         # Publish the chunk boundary only after all layer loads finish.
         self._completed_ends: dict[str, int] = {}
         self._pending_ends: dict[str, int] = {}
+        if worker.glm54_window_groups:
+            logger.info(
+                "Mooncake GLM-5.4 layerwise role=%s PCP=%d DCP=%d window_groups=%s block_sizes=%s",
+                worker.kv_role,
+                worker.pcp_size,
+                worker.dcp_size,
+                sorted(worker.glm54_window_groups),
+                worker.grouped_block_size,
+            )
         self._retain_running_prefix = self._can_retain_running_prefix(worker)
         if self._retain_running_prefix:
             logger.info("Mooncake layerwise keeps the full-attention prefix resident across prefill chunks")
@@ -294,6 +303,14 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
         result: dict[int, list[ReqMeta]] = {group: [] for group in range(worker.num_kv_cache_groups)}
         get_slots: list[tuple[ReqMeta, str, int, int | None]] = []
         tracker = worker._layerwise_session_tracker
+        # Only running requests carry computed_prefix_tokens. Without offload
+        # their main KV and live GLM windows stay resident between chunks.
+        keep_glm54_prefix = (
+            bool(worker.glm54_window_groups)
+            and worker.kv_role == "kv_producer"
+            and not worker.layerwise_offload
+            and not worker.has_shared_kv
+        )
         worker._current_layerwise_request_ids = {request.req_id for request in requests}
         worker._current_layerwise_last_chunk_req_ids = {request.req_id for request in requests if request.is_last_chunk}
         for request in requests:
@@ -303,7 +320,7 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                 if not worker.use_eagle and len(worker.cacheable_group_ids) == worker.num_kv_cache_groups:
                     cached_tokens = request.load_spec.pool_hit_tokens
             resident_prefix = (
-                self._retain_running_prefix
+                (self._retain_running_prefix or keep_glm54_prefix)
                 and request.load_spec is None
                 and 0 < cached_tokens <= request.computed_prefix_tokens
             )
@@ -338,17 +355,32 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
 
                 if not resident_prefix:
                     start = request.load_spec.vllm_cached_tokens // block_size if request.load_spec is not None else 0
-                    load_end = min(len(ids), cached_tokens // block_size)
-                    entries = (
-                        [
-                            (key(index), index)
-                            for index in range(start, min(load_end, len(hashes)))
-                            if selected(load_mask, index)
-                        ]
-                        if request.load_spec is not None and request.load_spec.can_load
-                        else []
-                    )
+                    glm54_window = group in worker.glm54_window_groups
+                    load_end = cached_tokens // block_size
+                    if not glm54_window:
+                        load_end = min(len(ids), load_end)
+                    entries = []
+                    if request.load_spec is not None and request.load_spec.can_load:
+                        # Never truncate a required GLM window to the local
+                        # block table or hash list. Unreachable holes are legal.
+                        end = load_end if glm54_window else min(load_end, len(hashes))
+                        for index in range(start, end):
+                            if not selected(load_mask, index):
+                                continue
+                            if index >= len(hashes):
+                                raise RuntimeError(
+                                    f"Missing GLM-5.4 window hash: req={request.req_id} group={group} block={index}"
+                                )
+                            entries.append((key(index), index))
                     entries = tracker.prepare_load_entries(request.req_id, entries, group_id=group)
+                    if glm54_window:
+                        for _, index in entries:
+                            if start <= index < load_end and selected(load_mask, index):
+                                if index >= len(ids) or not 0 < ids[index] < worker.num_blocks:
+                                    raise RuntimeError(
+                                        f"Missing GLM-5.4 window destination: req={request.req_id} "
+                                        f"group={group} block={index}"
+                                    )
                     entries = [
                         (name, index)
                         for name, index in entries
@@ -439,4 +471,7 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                     request.req_id, ((name, index) for name, index in key_indices if name in started), group_id=group
                 )
         worker._open_layerwise_get_sessions(get_slots)
+        if worker.glm54_window_groups and get_slots:
+            # Fail while preparation can still revoke this step's PUTs.
+            worker._check_hybrid_load_errors()
         return result

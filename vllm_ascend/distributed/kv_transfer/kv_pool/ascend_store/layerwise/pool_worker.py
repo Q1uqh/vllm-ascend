@@ -164,6 +164,11 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self._block_key_snapshots: dict[str, dict[int, dict[int, BlockKeySnapshot]]] = {}
         super()._init_kv_transfer_config(vllm_config, extra_config, use_layerwise, kv_cache_config)
         self.block_key_hybrid = self.use_block_key_layerwise and self.use_hybrid
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_layerwise import (
+            glm54_window_groups,
+        )
+
+        self.glm54_window_groups = glm54_window_groups(kv_cache_config) if self.block_key_hybrid else frozenset()
         if self.use_layerwise_transfer and self.dcp_size > 1:
             # Replicas share one payload even when other groups are DCP-sharded.
             self.dcp_replicated_group_ids = frozenset(
