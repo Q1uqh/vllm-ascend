@@ -13,12 +13,11 @@ from typing import Any
 
 from vllm.config.utils import hash_config
 from vllm.v1.core.kv_cache_utils import is_mamba_prefix_caching_group
-from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 
 from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import layerwise_cp_layout_digest
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import get_prefill_window_group_ids
 
 
 def make_block_key(
@@ -146,20 +145,27 @@ def supports_mixed_dcp_layout(config: Any, plan: KVCacheConfig, sizes: list[int]
     parallel = config.parallel_config
     dcp = parallel.decode_context_parallel_size
     groups = plan.kv_cache_groups
+    transfer = getattr(config, "kv_transfer_config", None)
     if not (
         parallel.tensor_parallel_size == parallel.pipeline_parallel_size == 1
         and parallel.prefill_context_parallel_size == dcp > 1
+        and getattr(transfer, "kv_role", None) == "kv_producer"
+        and transfer.kv_connector_extra_config.get("layerwise_num_shared_buffers") is None
         and len(groups) == len(sizes) >= 2
     ):
         return False
-    windows = get_prefill_window_group_ids(plan, getattr(config, "kv_transfer_config", None))
-    if not windows:
+    for group, size in zip(groups, sizes, strict=True):
+        if not group.prefix_cacheable:
+            return False
+        if group.dcp_sharded:
+            if group.manager_cls is not FullAttentionManager or size != group.block_size * dcp:
+                return False
+        elif group.manager_cls is not SlidingWindowManager or size != group.block_size:
+            return False
+    if {g.dcp_sharded for g in groups} != {True, False}:
         return False
-    return all(
-        group.dcp_sharded == (index not in windows)
-        and sizes[index] == group.block_size * (dcp if group.dcp_sharded else 1)
-        for index, group in enumerate(groups)
-    )
+    smallest = min(sizes)
+    return smallest > 0 and all(size % smallest == 0 for size in sizes)
 
 
 def validate_dcp_groups(kv_cache_config: KVCacheConfig) -> None:

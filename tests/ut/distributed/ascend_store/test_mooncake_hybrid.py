@@ -130,7 +130,6 @@ class TestMooncakeHybrid(unittest.TestCase):
         use_mla=False,
         pcp_size=1,
         pcp_rank=0,
-        prefill_window=False,
     ):
         groups = [
             KVCacheGroupSpec(
@@ -188,8 +187,6 @@ class TestMooncakeHybrid(unittest.TestCase):
                 pcp_size=pcp_size,
                 pcp_rank=pcp_rank,
             )
-        if prefill_window:
-            worker.prefill_window_groups = frozenset({2})
         store = MemoryRangeStore()
         worker.m_store = store
         arrays: dict[str, NDArray[np.uint8]] = {}
@@ -614,8 +611,8 @@ class TestMooncakeHybrid(unittest.TestCase):
         self.assertFalse(errors)
         self.assertFalse(store.open_reads)
 
-    def test_glm54_cold_hit_requires_live_window_pages_only(self):
-        worker, store, _, _, _ = self.make_hybrid(prefill_window=True)
+    def test_cold_hit_requires_live_window_pages_only(self):
+        worker, store, _, _, _ = self.make_hybrid()
         request = self.save_prefix(worker)
         request.can_save = False
         request.load_spec = LoadSpec(0, 64, can_load=True)
@@ -643,8 +640,24 @@ class TestMooncakeHybrid(unittest.TestCase):
         worker._data_plane.finish_sessions()
         self.assertFalse(store.open_reads)
 
-    def test_glm54_running_chunk_keeps_resident_prefix_but_resume_checks_tracked_pages(self):
-        worker, store, _, _, _ = self.make_hybrid(prefill_window=True)
+    def test_window_without_reachability_mask_skips_null_pages(self):
+        worker, _, _, _, _ = self.make_hybrid()
+        worker.token_database.load_mask.return_value = (None, None, None)
+        request = ReqMeta(
+            "window",
+            token_len_chunk=64,
+            block_ids_by_group=[[1, 2, 3, 4], [1, 2], [0, 0, 0, 4]],
+            block_hashes=[b"h0", b"h1", b"h2", b"h3"],
+            load_spec=LoadSpec(0, 64, can_load=True),
+        )
+        with patch.object(worker, "_open_layerwise_get_sessions"):
+            views = worker._data_plane.prepare_sessions([request])
+        keys = views[2][0].transfer.load_block_keys
+        self.assertEqual(keys[:3], [None] * 3)
+        self.assertIsNotNone(keys[3])
+
+    def test_running_chunk_keeps_resident_prefix_but_resume_checks_tracked_pages(self):
+        worker, store, _, _, _ = self.make_hybrid()
         request = self.save_prefix(worker, last_chunk=False)
         request.save_start_token = request.computed_prefix_tokens = 64
         request.block_ids_by_group[2] = [0, 0, 0, 4]
@@ -662,7 +675,7 @@ class TestMooncakeHybrid(unittest.TestCase):
         self.assertFalse(store.open_reads)
 
     def test_prefill_window_get_start_failure_rolls_back_other_requests_puts(self):
-        worker, store, _, jobs, errors = self.make_hybrid(prefill_window=True)
+        worker, store, _, jobs, errors = self.make_hybrid()
         request = self.save_prefix(worker)
         request.can_save = False
         request.load_spec = LoadSpec(0, 64, can_load=True)

@@ -62,6 +62,11 @@ def test_mixed_dcp_uses_group_properties_without_layer_bindings():
     groups[0].dcp_sharded = True
     assert not supports_mixed_dcp_layout(config, plan, [1024, 1024, 128, 1024])
     groups[0].dcp_sharded = False
+    groups[1].block_size = 64
+    assert supports_mixed_dcp_layout(config, plan, [128, 512, 128, 1024])
+    groups[1].block_size = 72
+    assert not supports_mixed_dcp_layout(config, plan, [128, 576, 128, 1024])
+    groups[1].block_size = 128
     groups[1].prefix_cacheable = False
     assert not supports_mixed_dcp_layout(config, plan, sizes)
 
