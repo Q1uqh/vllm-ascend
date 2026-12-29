@@ -18,8 +18,8 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import BatchResultShapeError
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
-    get_prefill_window_group_ids,
     get_sharded_mamba_group_ids,
+    supports_resident_window_prefix,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.dspark_prefix_cache import DSparkPrefixKeys
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
@@ -78,7 +78,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         self._use_resident_window_prefix = (
             self.block_key_hybrid
             and not self.layerwise_offload
-            and bool(get_prefill_window_group_ids(kv_cache_config, vllm_config.kv_transfer_config))
+            and supports_resident_window_prefix(kv_cache_config, vllm_config.kv_transfer_config)
         )
         self.layerwise_keys = (
             self.layerwise_backend.bind_layerwise_keys(

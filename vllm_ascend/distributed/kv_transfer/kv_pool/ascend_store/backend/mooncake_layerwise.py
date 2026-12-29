@@ -12,7 +12,7 @@ from typing import Any
 
 from vllm.config.utils import hash_config
 from vllm.v1.core.kv_cache_utils import is_mamba_prefix_caching_group
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 
 from vllm_ascend.ascend_config import KVPPConfig
@@ -145,25 +145,18 @@ def validate_dcp_groups(
 ) -> None:
     """Validate public cache groups using the effective sizes used for lookup."""
     sizes = []
-    has_window = False
-    shard_managers = set()
     for group, size in zip(kv_cache_config.kv_cache_groups, grouped_block_size, strict=True):
         if not group.prefix_cacheable:
             continue
         if is_mamba_prefix_caching_group(group):
             raise ValueError("Mooncake layerwise DCP does not support recurrent/align-state cache groups.")
         if issubclass(group.manager_cls, SlidingWindowManager):
-            if group.dcp_sharded or group.manager_cls is not SlidingWindowManager or not allow_replicated_windows:
+            if group.dcp_sharded or not allow_replicated_windows:
                 raise ValueError("Mooncake layerwise DCP only supports replicated windows in native hybrid prefill.")
-            has_window = True
         elif not group.dcp_sharded:
             raise ValueError(f"Mooncake layerwise DCP requires {group.manager_cls.__name__} to be DCP-sharded.")
-        else:
-            shard_managers.add(group.manager_cls)
         sizes.append(size)
 
-    if has_window and shard_managers != {FullAttentionManager}:
-        raise ValueError("Mooncake replicated windows require DCP-sharded full attention groups.")
     if not sizes:
         return
     smallest_block_size = min(sizes)

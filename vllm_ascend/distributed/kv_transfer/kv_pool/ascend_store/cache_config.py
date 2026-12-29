@@ -294,19 +294,15 @@ def infer_group_block_sizes(
     return [resolve_dcp_kv_block_size(group, dcp_size) for group in kv_cache_groups]
 
 
-def get_prefill_window_group_ids(config: KVCacheConfig, transfer: Any) -> frozenset[int]:
-    """Select resident windows from prefix-cacheable attention groups with a common page size."""
+def supports_resident_window_prefix(config: KVCacheConfig, transfer: Any) -> bool:
+    """Allow local prefix reuse for resident full attention and sliding windows on prefill."""
     if getattr(transfer, "kv_role", None) != "kv_producer":
-        return frozenset()
+        return False
     if getattr(transfer, "kv_connector_extra_config", {}).get("layerwise_num_shared_buffers") is not None:
-        return frozenset()
+        return False
 
-    groups = getattr(config, "kv_cache_groups", ())
-    if {g.manager_cls for g in groups} != {FullAttentionManager, SlidingWindowManager}:
-        return frozenset()
-    if not all(g.prefix_cacheable for g in groups) or len({g.block_size for g in groups}) != 1:
-        return frozenset()
-    return frozenset(i for i, g in enumerate(groups) if g.manager_cls is SlidingWindowManager)
+    managers = {group.manager_cls for group in config.kv_cache_groups if group.prefix_cacheable}
+    return managers == {FullAttentionManager, SlidingWindowManager}
 
 
 def get_sharded_mamba_group_ids(kv_cache_config: KVCacheConfig) -> set[int]:

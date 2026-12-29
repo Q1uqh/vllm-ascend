@@ -17,6 +17,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_b
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_layerwise import (
     validate_dcp_groups,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import supports_resident_window_prefix
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_scheduler import LayerwiseKVPoolScheduler
 
 
@@ -37,29 +38,69 @@ def test_dcp_sharded_groups_exclude_replicas_and_pcp_shards():
     assert get_dcp_sharded_group_ids(groups, {0, 2}) == set()
 
 
-def test_mixed_dcp_uses_group_properties_without_layer_bindings():
-    def group(manager, sharded):
-        return NS(manager_cls=manager, block_size=128, dcp_sharded=sharded, prefix_cacheable=True)
+@pytest.mark.parametrize(
+    "managers",
+    [
+        (FullAttentionManager,),
+        (SlidingWindowManager,),
+        (FullAttentionManager, SlidingWindowManager, object),
+    ],
+)
+def test_resident_prefix_requires_both_attention_types_and_no_other_public_groups(managers):
+    groups = [NS(manager_cls=manager, prefix_cacheable=True) for manager in managers]
+    assert not supports_resident_window_prefix(NS(kv_cache_groups=groups), NS(kv_role="kv_producer"))
 
-    groups = [
-        group(SlidingWindowManager, False),
-        group(FullAttentionManager, True),
-        group(SlidingWindowManager, False),
-        group(FullAttentionManager, True),
-    ]
-    plan = NS(kv_cache_groups=groups)
-    sizes = [128, 1024, 128, 1024]
-    validate_dcp_groups(plan, sizes, allow_replicated_windows=True)
-    groups[0].dcp_sharded = True
+
+def test_mixed_dcp_uses_group_properties_without_layer_bindings():
+    def public_group(manager, size, sharded):
+        return NS(
+            manager_cls=manager,
+            manager_config=NS(params=None),
+            block_size=size,
+            dcp_sharded=sharded,
+            prefix_cacheable=True,
+        )
+
+    main = public_group(FullAttentionManager, 64, True)
+    window = public_group(SlidingWindowManager, 128, False)
+    private = NS(manager_cls=object, block_size=72, dcp_sharded=False, prefix_cacheable=False)
+    plan = NS(kv_cache_groups=[main, private, window])
+    transfer = NS(kv_role="kv_producer", kv_connector_extra_config={})
+
+    def validate(sizes):
+        validate_dcp_groups(plan, sizes, allow_replicated_windows=supports_resident_window_prefix(plan, transfer))
+
+    assert supports_resident_window_prefix(plan, transfer)
+    validate([512, 72, 128])
+    window.dcp_sharded = True
     with pytest.raises(ValueError, match="replicated windows"):
-        validate_dcp_groups(plan, [1024, 1024, 128, 1024], allow_replicated_windows=True)
-    groups[0].dcp_sharded = False
-    groups[1].block_size = 72
+        validate([512, 72, 1024])
+    window.dcp_sharded = False
+    main.dcp_sharded = False
+    with pytest.raises(ValueError, match="DCP-sharded"):
+        validate([64, 72, 128])
+    main.dcp_sharded = True
+    main.block_size = 72
     with pytest.raises(ValueError, match="multiple"):
-        validate_dcp_groups(plan, [128, 576, 128, 1024], allow_replicated_windows=True)
-    groups[1].prefix_cacheable = False
-    groups[1].dcp_sharded = False
-    validate_dcp_groups(plan, [128, 72, 128, 1024], allow_replicated_windows=True)
+        validate([576, 72, 128])
+
+
+def test_resident_lookup_skips_local_blocks_per_public_group():
+    def lookup(hashes, token_len, query_group_hits, *, log_context, hbm_hit_tokens):
+        assert hbm_hit_tokens == 512
+        assert query_group_hits(0, hashes[3::4], None) == [hashes[7]]
+        assert query_group_hits(2, hashes, [True] * 6 + [False, True]) == [hashes[4], hashes[5], hashes[7]]
+        return token_len
+
+    scheduler = NS(
+        grouped_block_size=[512, 72, 128],
+        cache_coordinator=NS(find_reachable_hit_tokens=lookup),
+        _make_layerwise_hit_check_keys=Mock(return_value=["key"]),
+        _query_layerwise_block_hits=lambda keys: [True] * len(keys),
+    )
+    request = NS(request_id="mixed", block_hashes=[bytes([i]) for i in range(8)])
+    assert LayerwiseKVPoolScheduler._lookup_layerwise_with_coordinator(scheduler, request, 1024, 512) == 1024
+    assert scheduler._make_layerwise_hit_check_keys.call_count == 4
 
 
 @pytest.mark.parametrize("role,buffers", [("kv_consumer", None), ("kv_producer", 2)])
@@ -68,10 +109,12 @@ def test_glm54_mixed_cp_is_limited_to_native_prefill(role, buffers):
     config.parallel_config.prefill_context_parallel_size = 8
     config.parallel_config.decode_context_parallel_size = 8
     config.kv_transfer_config = NS(kv_role=role, kv_connector_extra_config={"layerwise_num_shared_buffers": buffers})
+    plan = _glm54_indexer_plan(8)
+    assert not supports_resident_window_prefix(plan, config.kv_transfer_config)
     with pytest.raises(ValueError, match="replicated windows"):
         MooncakeBackend.bind_layerwise_keys(
             vllm_config=config,
-            kv_cache_config=_glm54_indexer_plan(8),
+            kv_cache_config=plan,
             model_name="glm54",
             use_hybrid=True,
             grouped_block_size=[1024, 128],

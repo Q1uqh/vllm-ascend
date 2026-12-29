@@ -39,7 +39,10 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
     MemoryLocation,
     buffer_arrays,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import get_sharded_mamba_group_ids
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
+    get_sharded_mamba_group_ids,
+    supports_resident_window_prefix,
+)
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.kv_transfer.utils.utils import QOS_KEY
 from vllm_ascend.distributed.parallel_state import get_global_rank
@@ -340,10 +343,7 @@ class MooncakeBackend(Backend):
                 kv_cache_config,
                 grouped_block_size,
                 allow_replicated_windows=(
-                    stacked_cp
-                    and use_hybrid
-                    and getattr(transfer, "kv_role", None) == "kv_producer"
-                    and transfer.kv_connector_extra_config.get("layerwise_num_shared_buffers") is None
+                    stacked_cp and use_hybrid and supports_resident_window_prefix(kv_cache_config, transfer)
                 ),
             )
             model_config = getattr(vllm_config, "model_config", None)
@@ -410,8 +410,13 @@ class MooncakeBackend(Backend):
             if dcp_size > 1:
                 dcp_groups = get_dcp_sharded_group_ids(kv_cache_config.kv_cache_groups, pcp_sharded_group_ids)
             return LayerwiseKeyBuilder(
-                make_key, pp_size, pcp_size, pcp_sharded_group_ids, dcp_size,
-                dcp_sharded_group_ids=dcp_groups, owner_stages=owner_stages,
+                make_key,
+                pp_size,
+                pcp_size,
+                pcp_sharded_group_ids,
+                dcp_size,
+                dcp_sharded_group_ids=dcp_groups,
+                owner_stages=owner_stages,
             )
 
         def make_single_group_key(group: int, block_hash: str, head: int, stage: int) -> str:
