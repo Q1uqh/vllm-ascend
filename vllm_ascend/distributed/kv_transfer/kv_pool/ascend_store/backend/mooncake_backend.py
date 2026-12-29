@@ -31,6 +31,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base impor
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import (
     LayerwiseKeyBuilder,
+    get_dcp_sharded_group_ids,
     with_mtp_layer_order_namespace,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
@@ -405,7 +406,11 @@ class MooncakeBackend(Backend):
                 pcp_size,
                 pcp_sharded_group_ids,
                 dcp_size,
-                dcp_sharded_group_ids={0} if glm54_cp else None,
+                dcp_sharded_group_ids=(
+                    get_dcp_sharded_group_ids(kv_cache_config.kv_cache_groups, pcp_sharded_group_ids)
+                    if glm54_cp
+                    else None
+                ),
                 owner_stages=owner_stages,
             )
 
