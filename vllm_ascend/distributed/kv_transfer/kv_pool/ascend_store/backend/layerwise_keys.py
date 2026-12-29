@@ -19,11 +19,6 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, MambaSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import infer_group_block_sizes
 
 
-def validate_stacked_cp_topology(tp_size: int, pcp_size: int, dcp_size: int) -> None:
-    if dcp_size not in (pcp_size, pcp_size * tp_size):
-        raise ValueError(f"Stacked DCP must span PCP or PCP x TP; got PCP={pcp_size}, TP={tp_size}, DCP={dcp_size}.")
-
-
 def get_dcp_sharded_group_ids(
     kv_cache_groups: Sequence[KVCacheGroup], pcp_sharded_group_ids: set[int]
 ) -> set[int]:

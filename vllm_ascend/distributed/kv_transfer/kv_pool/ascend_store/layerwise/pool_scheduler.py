@@ -400,7 +400,6 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         num_computed_tokens: int,
     ) -> int:
         if self.block_key_hybrid:
-            # Only the suffix beyond the local resident prefix needs pool objects.
             local_tokens = num_computed_tokens if self._use_resident_window_prefix else 0
             return self._lookup_layerwise_with_coordinator(request, token_len, local_tokens)
         return self._lookup_block_key_contiguous(request, token_len, num_computed_tokens)

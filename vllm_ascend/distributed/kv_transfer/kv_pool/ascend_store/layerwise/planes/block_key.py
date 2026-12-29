@@ -53,14 +53,7 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
         self._completed_ends: dict[str, int] = {}
         self._pending_ends: dict[str, int] = {}
         if worker.dependent_window_groups:
-            logger.info(
-                "Mooncake dependent-window layerwise role=%s PCP=%d DCP=%d window_groups=%s block_sizes=%s",
-                worker.kv_role,
-                worker.pcp_size,
-                worker.dcp_size,
-                sorted(worker.dependent_window_groups),
-                worker.grouped_block_size,
-            )
+            logger.info("Mooncake resident window groups=%s", sorted(worker.dependent_window_groups))
         self._retain_running_prefix = self._can_retain_running_prefix(worker)
         if self._retain_running_prefix:
             logger.info("Mooncake layerwise keeps the full-attention prefix resident across prefill chunks")
@@ -303,10 +296,10 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
         result: dict[int, list[ReqMeta]] = {group: [] for group in range(worker.num_kv_cache_groups)}
         get_slots: list[tuple[ReqMeta, str, int, int | None]] = []
         tracker = worker._layerwise_session_tracker
-        # Only running requests carry computed_prefix_tokens. Without offload
-        # their main KV and live windows stay resident between chunks.
         window_groups = worker.dependent_window_groups if not worker.layerwise_offload else frozenset()
-        keep_window_prefix = bool(window_groups) and worker.kv_role == "kv_producer" and not worker.has_shared_kv
+        retain_prefix = self._retain_running_prefix or (
+            bool(window_groups) and worker.kv_role == "kv_producer" and not worker.has_shared_kv
+        )
         worker._current_layerwise_request_ids = {request.req_id for request in requests}
         worker._current_layerwise_last_chunk_req_ids = {request.req_id for request in requests if request.is_last_chunk}
         for request in requests:
@@ -316,7 +309,7 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                 if not worker.use_eagle and len(worker.cacheable_group_ids) == worker.num_kv_cache_groups:
                     cached_tokens = request.load_spec.pool_hit_tokens
             resident_prefix = (
-                (self._retain_running_prefix or keep_window_prefix)
+                retain_prefix
                 and request.load_spec is None
                 and 0 < cached_tokens <= request.computed_prefix_tokens
             )
@@ -347,41 +340,42 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                 store_mask = request.transfer.store_masks[group] if request.transfer.store_masks is not None else None
 
                 def key(index, group=group, hashes=hashes):
+                    if index >= len(hashes):
+                        raise RuntimeError(
+                            f"Missing dependent window hash: req={request.req_id} group={group} block={index}"
+                        )
                     return worker._make_layerwise_full_key(group, block_hash_to_str(hashes[index]))
 
                 if not resident_prefix:
                     start = request.load_spec.vllm_cached_tokens // block_size if request.load_spec is not None else 0
-                    dependent_window = group in window_groups
+                    window = group in window_groups
                     load_end = cached_tokens // block_size
-                    if not dependent_window:
-                        load_end = min(len(ids), load_end)
-                    entries = []
-                    if request.load_spec is not None and request.load_spec.can_load:
-                        # Never truncate a required dependent window to the local
-                        # block table or hash list. Unreachable holes are legal.
-                        end = load_end if dependent_window else min(load_end, len(hashes))
-                        for index in range(start, end):
-                            if not selected(load_mask, index):
-                                continue
-                            if index >= len(hashes):
-                                raise RuntimeError(
-                                    f"Missing dependent window hash: req={request.req_id} group={group} block={index}"
-                                )
-                            entries.append((key(index), index))
+                    if not window:
+                        load_end = min(load_end, len(ids))
+                    entries = (
+                        [
+                            (key(index), index)
+                            for index in range(start, load_end if window else min(load_end, len(hashes)))
+                            if selected(load_mask, index)
+                        ]
+                        if request.load_spec is not None and request.load_spec.can_load
+                        else []
+                    )
                     entries = tracker.prepare_load_entries(request.req_id, entries, group_id=group)
-                    if dependent_window:
-                        for _, index in entries:
-                            if start <= index < load_end and selected(load_mask, index):
-                                if index >= len(ids) or not 0 < ids[index] < worker.num_blocks:
-                                    raise RuntimeError(
-                                        f"Missing dependent window destination: req={request.req_id} "
-                                        f"group={group} block={index}"
-                                    )
                     entries = [
                         (name, index)
                         for name, index in entries
-                        if start <= index < load_end and selected(load_mask, index) and ids[index] != NULL_BLOCK_ID
+                        if start <= index < load_end
+                        and selected(load_mask, index)
+                        and (window or ids[index] != NULL_BLOCK_ID)
                     ]
+                    if window:
+                        for _, index in entries:
+                            if index >= len(ids) or not 0 < ids[index] < worker.num_blocks:
+                                raise RuntimeError(
+                                    f"Missing dependent window destination: req={request.req_id} "
+                                    f"group={group} block={index}"
+                                )
                     view.transfer.load_block_keys = [None] * (max((index for _, index in entries), default=-1) + 1)
                     for name, index in entries:
                         view.transfer.load_block_keys[index] = name

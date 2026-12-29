@@ -105,7 +105,6 @@ def _load_production():
             "LayerwiseKeyBuilder",
             "get_dcp_sharded_group_ids",
             "layerwise_cp_layout_digest",
-            "validate_stacked_cp_topology",
             "with_mtp_layer_order_namespace",
         },
     )

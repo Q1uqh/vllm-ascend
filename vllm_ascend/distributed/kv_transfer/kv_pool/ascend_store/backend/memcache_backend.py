@@ -27,7 +27,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_
     LayerwiseKeyBuilder,
     get_dcp_sharded_group_ids,
     layerwise_cp_layout_digest,
-    validate_stacked_cp_topology,
     with_mtp_layer_order_namespace,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
@@ -55,7 +54,8 @@ def _cp_layout_namespace(vllm_config: Any, kv_cache_config: KVCacheConfig, block
 
 
 def _validate_stacked_pcp_dcp_topology(vllm_config: VllmConfig, tp_size: int, pcp_size: int, dcp_size: int) -> None:
-    validate_stacked_cp_topology(tp_size, pcp_size, dcp_size)
+    if dcp_size not in (pcp_size, pcp_size * tp_size):
+        raise ValueError(f"Stacked DCP must span PCP or PCP x TP; got PCP={pcp_size}, TP={tp_size}, DCP={dcp_size}.")
     if dcp_size == pcp_size * tp_size and tp_size > 1:
         model_config = vllm_config.model_config
         num_kv_heads = 1 if model_config.use_mla else model_config.get_total_num_kv_heads()

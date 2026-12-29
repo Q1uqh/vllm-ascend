@@ -302,26 +302,21 @@ def get_dependent_window_group_ids(config: KVCacheConfig, transfer: Any) -> froz
         return frozenset()
 
     groups = getattr(config, "kv_cache_groups", ())
-    owners = [group for group in groups if getattr(group, "source_layers", None)]
+    owners = [g for g in groups if getattr(g, "source_layers", None)]
     if len(owners) != 1 or owners[0].manager_cls is not FullAttentionManager:
         return frozenset()
-
     owner = owners[0]
     sources = owner.source_layers
     if not isinstance(sources, Mapping) or not set(sources.values()).issubset(owner.layer_names):
         return frozenset()
-    windows = set()
-    names: set[str] = set()
-    for index, group in enumerate(groups):
-        if group is owner:
-            continue
-        if group.manager_cls is not SlidingWindowManager or group.block_size != owner.block_size:
-            return frozenset()
-        if not group.layer_names or names.intersection(group.layer_names):
-            return frozenset()
-        windows.add(index)
-        names.update(group.layer_names)
-    return frozenset(windows) if names == sources.keys() else frozenset()
+    windows = {i: g for i, g in enumerate(groups) if g is not owner}
+    if any(
+        g.manager_cls is not SlidingWindowManager or g.block_size != owner.block_size or not g.layer_names
+        for g in windows.values()
+    ):
+        return frozenset()
+    names = [name for g in windows.values() for name in g.layer_names]
+    return frozenset(windows) if len(names) == len(sources) and set(names) == sources.keys() else frozenset()
 
 
 def get_sharded_mamba_group_ids(kv_cache_config: KVCacheConfig) -> set[int]:
