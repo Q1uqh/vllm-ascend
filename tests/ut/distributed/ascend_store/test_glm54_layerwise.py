@@ -10,7 +10,10 @@ import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 # isort: split
 from tests.ut.distributed.ascend_store.test_pool_worker import make_worker
 from tests.ut.models.test_glm54_cache_config import make_builder, make_config, make_layer_configs, make_specs
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import get_dcp_sharded_group_ids
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import (
+    get_dcp_sharded_group_ids,
+    validate_stacked_cp_topology,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend import MooncakeBackend
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_layerwise import supports_glm54_cp
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_scheduler import LayerwiseKVPoolScheduler
@@ -24,6 +27,13 @@ def _glm54_indexer_plan(dcp_size):
     layers = make_layer_configs(make_specs(layers=2, loop_layers=(1,)))
     groups = builder.get_kv_cache_groups(config, layers)
     return builder.get_kv_cache_config_from_groups(config, groups, num_blocks=8)
+
+
+def test_stacked_cp_topology():
+    validate_stacked_cp_topology(2, 4, 4)
+    validate_stacked_cp_topology(2, 4, 8)
+    with pytest.raises(ValueError, match="Stacked DCP must span"):
+        validate_stacked_cp_topology(2, 4, 2)
 
 
 def test_dcp_sharded_groups_exclude_replicas_and_pcp_shards():

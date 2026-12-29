@@ -32,6 +32,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base impor
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import (
     LayerwiseKeyBuilder,
     get_dcp_sharded_group_ids,
+    validate_stacked_cp_topology,
     with_mtp_layer_order_namespace,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
@@ -343,10 +344,7 @@ class MooncakeBackend(Backend):
             model_config = getattr(vllm_config, "model_config", None)
             tp_size = parallel.tensor_parallel_size
             if stacked_cp:
-                if dcp_size not in (pcp_size, pcp_size * tp_size):
-                    raise ValueError(
-                        f"Stacked DCP must span PCP or PCP x TP; got PCP={pcp_size}, TP={tp_size}, DCP={dcp_size}."
-                    )
+                validate_stacked_cp_topology(tp_size, pcp_size, dcp_size)
                 if not getattr(model_config, "use_mla", False):
                     raise ValueError("Mooncake layerwise PCP + DCP requires a model with use_mla=True.")
             else:

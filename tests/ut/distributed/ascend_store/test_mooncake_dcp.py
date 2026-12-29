@@ -78,6 +78,15 @@ class TestMooncakeDCP(unittest.TestCase):
             worker.wait_for_previous_save()
             workers[rank] = (worker, pages)
 
+        for group in (0, 1):
+            reports = 0
+            for worker, _ in workers.values():
+                if worker._is_layerwise_save_owner(group):
+                    mask = worker._layerwise_save_mask(["shared-block"], group)
+                    reports += int(mask is None or mask[0])
+            factor = workers[0][0].group_tp_replication_factors[group]
+            self.assertEqual(reports * factor, pcp_size)
+
         self.assertEqual(len(store.complete), 2 * dcp_size + 1)
         with patch.object(MooncakeBackend, "create_scheduler_client", return_value=store):
             scheduler = LayerwiseKVPoolScheduler(workers[0][0].vllm_config, True, plan)
