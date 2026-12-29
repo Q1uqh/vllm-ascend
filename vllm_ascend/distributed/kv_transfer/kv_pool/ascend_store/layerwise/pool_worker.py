@@ -44,7 +44,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.session_tr
     LayerwiseSessionTracker,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
-    get_dependent_window_group_ids,
+    get_prefill_window_group_ids,
     get_group_block_size,
     infer_dcp_mismatch_info,
     is_kv_save_role,
@@ -165,8 +165,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self._block_key_snapshots: dict[str, dict[int, dict[int, BlockKeySnapshot]]] = {}
         super()._init_kv_transfer_config(vllm_config, extra_config, use_layerwise, kv_cache_config)
         self.block_key_hybrid = self.use_block_key_layerwise and self.use_hybrid
-        self.dependent_window_groups = (
-            get_dependent_window_group_ids(kv_cache_config, vllm_config.kv_transfer_config)
+        self.prefill_window_groups = (
+            get_prefill_window_group_ids(kv_cache_config, vllm_config.kv_transfer_config)
             if self.block_key_hybrid
             else frozenset()
         )
@@ -927,7 +927,12 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
 
     def _group_tp_replication_factor(self, group_id: int) -> int:
         # Mixed DCP requires TP=1. One PCP replica reports each shared window key.
-        if self.dcp_size > 1 and group_id in self.dependent_window_groups and self._uses_pcp_save_mask(group_id):
+        if (
+            self.use_block_key_layerwise
+            and self.tp_size == 1
+            and self.dcp_size > 1
+            and self._uses_pcp_save_mask(group_id)
+        ):
             return self.pcp_size
         return super()._group_tp_replication_factor(group_id)
 

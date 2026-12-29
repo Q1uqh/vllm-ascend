@@ -18,7 +18,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 
 from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import layerwise_cp_layout_digest
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import get_dependent_window_group_ids
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import get_prefill_window_group_ids
 
 
 def make_block_key(
@@ -152,7 +152,7 @@ def supports_mixed_dcp_layout(config: Any, plan: KVCacheConfig, sizes: list[int]
         and len(groups) == len(sizes) >= 2
     ):
         return False
-    windows = get_dependent_window_group_ids(plan, getattr(config, "kv_transfer_config", None))
+    windows = get_prefill_window_group_ids(plan, getattr(config, "kv_transfer_config", None))
     if not windows:
         return False
     return all(

@@ -52,8 +52,8 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
         # Publish the chunk boundary only after all layer loads finish.
         self._completed_ends: dict[str, int] = {}
         self._pending_ends: dict[str, int] = {}
-        if worker.dependent_window_groups:
-            logger.info("Mooncake resident window groups=%s", sorted(worker.dependent_window_groups))
+        if worker.prefill_window_groups:
+            logger.info("Mooncake resident window groups=%s", sorted(worker.prefill_window_groups))
         self._retain_running_prefix = self._can_retain_running_prefix(worker)
         if self._retain_running_prefix:
             logger.info("Mooncake layerwise keeps the full-attention prefix resident across prefill chunks")
@@ -296,7 +296,7 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
         result: dict[int, list[ReqMeta]] = {group: [] for group in range(worker.num_kv_cache_groups)}
         get_slots: list[tuple[ReqMeta, str, int, int | None]] = []
         tracker = worker._layerwise_session_tracker
-        window_groups = worker.dependent_window_groups if not worker.layerwise_offload else frozenset()
+        window_groups = worker.prefill_window_groups if not worker.layerwise_offload else frozenset()
         retain_prefix = self._retain_running_prefix or (
             bool(window_groups) and worker.kv_role == "kv_producer" and not worker.has_shared_kv
         )
@@ -342,7 +342,7 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                 def key(index, group=group, hashes=hashes):
                     if index >= len(hashes):
                         raise RuntimeError(
-                            f"Missing dependent window hash: req={request.req_id} group={group} block={index}"
+                            f"Missing prefill window hash: req={request.req_id} group={group} block={index}"
                         )
                     return worker._make_layerwise_full_key(group, block_hash_to_str(hashes[index]))
 
@@ -373,7 +373,7 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                         for _, index in entries:
                             if index >= len(ids) or not 0 < ids[index] < worker.num_blocks:
                                 raise RuntimeError(
-                                    f"Missing dependent window destination: req={request.req_id} "
+                                    f"Missing prefill window destination: req={request.req_id} "
                                     f"group={group} block={index}"
                                 )
                     view.transfer.load_block_keys = [None] * (max((index for _, index in entries), default=-1) + 1)

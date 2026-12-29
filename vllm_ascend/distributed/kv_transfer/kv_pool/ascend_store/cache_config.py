@@ -294,29 +294,19 @@ def infer_group_block_sizes(
     return [resolve_dcp_kv_block_size(group, dcp_size) for group in kv_cache_groups]
 
 
-def get_dependent_window_group_ids(config: KVCacheConfig, transfer: Any) -> frozenset[int]:
-    """Identify resident prefill windows whose layers all read from one full-attention group."""
+def get_prefill_window_group_ids(config: KVCacheConfig, transfer: Any) -> frozenset[int]:
+    """Select resident windows from prefix-cacheable attention groups with a common page size."""
     if getattr(transfer, "kv_role", None) != "kv_producer":
         return frozenset()
     if getattr(transfer, "kv_connector_extra_config", {}).get("layerwise_num_shared_buffers") is not None:
         return frozenset()
 
     groups = getattr(config, "kv_cache_groups", ())
-    owners = [g for g in groups if getattr(g, "source_layers", None)]
-    if len(owners) != 1 or owners[0].manager_cls is not FullAttentionManager:
+    if {g.manager_cls for g in groups} != {FullAttentionManager, SlidingWindowManager}:
         return frozenset()
-    owner = owners[0]
-    sources = owner.source_layers
-    if not isinstance(sources, Mapping) or not set(sources.values()).issubset(owner.layer_names):
+    if not all(g.prefix_cacheable for g in groups) or len({g.block_size for g in groups}) != 1:
         return frozenset()
-    windows = {i: g for i, g in enumerate(groups) if g is not owner}
-    if any(
-        g.manager_cls is not SlidingWindowManager or g.block_size != owner.block_size or not g.layer_names
-        for g in windows.values()
-    ):
-        return frozenset()
-    names = [name for g in windows.values() for name in g.layer_names]
-    return frozenset(windows) if len(names) == len(sources) and set(names) == sources.keys() else frozenset()
+    return frozenset(i for i, g in enumerate(groups) if g.manager_cls is SlidingWindowManager)
 
 
 def get_sharded_mamba_group_ids(kv_cache_config: KVCacheConfig) -> set[int]:

@@ -37,19 +37,17 @@ def test_dcp_sharded_groups_exclude_replicas_and_pcp_shards():
     assert get_dcp_sharded_group_ids(groups, {0, 2}) == set()
 
 
-def test_mixed_dcp_requires_complete_window_dependencies():
-    owner = NS(
-        manager_cls=FullAttentionManager,
-        layer_names=["main"],
-        source_layers={"w1": "main", "w2": "main"},
-        block_size=128,
-        dcp_sharded=True,
-    )
-    windows = [
-        NS(manager_cls=SlidingWindowManager, layer_names=[name], block_size=128, dcp_sharded=False)
-        for name in ("w1", "w2")
+def test_mixed_dcp_uses_group_properties_without_layer_bindings():
+    def group(manager, sharded):
+        return NS(manager_cls=manager, block_size=128, dcp_sharded=sharded, prefix_cacheable=True)
+
+    groups = [
+        group(SlidingWindowManager, False),
+        group(FullAttentionManager, True),
+        group(SlidingWindowManager, False),
+        group(FullAttentionManager, True),
     ]
-    plan = NS(kv_cache_groups=[windows[0], owner, windows[1]])
+    plan = NS(kv_cache_groups=groups)
     config = NS(
         parallel_config=NS(
             tensor_parallel_size=1,
@@ -59,14 +57,13 @@ def test_mixed_dcp_requires_complete_window_dependencies():
         ),
         kv_transfer_config=NS(kv_role="kv_producer", kv_connector_extra_config={}),
     )
-    sizes = [128, 1024, 128]
+    sizes = [128, 1024, 128, 1024]
     assert supports_mixed_dcp_layout(config, plan, sizes)
-    windows[0].dcp_sharded = True
-    assert not supports_mixed_dcp_layout(config, plan, [1024, 1024, 128])
-    windows[0].dcp_sharded = False
-    for sources in ({}, {"w1": "main"}, {"w1": "main", "w2": "missing"}):
-        owner.source_layers = sources
-        assert not supports_mixed_dcp_layout(config, plan, sizes)
+    groups[0].dcp_sharded = True
+    assert not supports_mixed_dcp_layout(config, plan, [1024, 1024, 128, 1024])
+    groups[0].dcp_sharded = False
+    groups[1].prefix_cacheable = False
+    assert not supports_mixed_dcp_layout(config, plan, sizes)
 
 
 def test_glm54_mixed_cp_is_limited_to_native_prefill():
