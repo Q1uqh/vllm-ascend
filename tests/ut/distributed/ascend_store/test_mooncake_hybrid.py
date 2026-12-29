@@ -130,7 +130,7 @@ class TestMooncakeHybrid(unittest.TestCase):
         use_mla=False,
         pcp_size=1,
         pcp_rank=0,
-        glm54_window=False,
+        dependent_window=False,
     ):
         groups = [
             KVCacheGroupSpec(
@@ -188,8 +188,8 @@ class TestMooncakeHybrid(unittest.TestCase):
                 pcp_size=pcp_size,
                 pcp_rank=pcp_rank,
             )
-        if glm54_window:
-            worker.glm54_window_groups = frozenset({2})
+        if dependent_window:
+            worker.dependent_window_groups = frozenset({2})
         store = MemoryRangeStore()
         worker.m_store = store
         arrays: dict[str, NDArray[np.uint8]] = {}
@@ -615,7 +615,7 @@ class TestMooncakeHybrid(unittest.TestCase):
         self.assertFalse(store.open_reads)
 
     def test_glm54_cold_hit_requires_live_window_pages_only(self):
-        worker, store, _, _, _ = self.make_hybrid(glm54_window=True)
+        worker, store, _, _, _ = self.make_hybrid(dependent_window=True)
         request = self.save_prefix(worker)
         request.can_save = False
         request.load_spec = LoadSpec(0, 64, can_load=True)
@@ -630,7 +630,7 @@ class TestMooncakeHybrid(unittest.TestCase):
             with self.subTest(ids=ids, count=count):
                 request.block_ids_by_group[2] = ids
                 request.block_hashes = hashes[:count]
-                with self.assertRaisesRegex(RuntimeError, f"Missing GLM-5.4 window {missing}"):
+                with self.assertRaisesRegex(RuntimeError, f"Missing dependent window {missing}"):
                     worker._data_plane.prepare_sessions([request])
                 self.assertFalse(store.open_reads)
 
@@ -644,7 +644,7 @@ class TestMooncakeHybrid(unittest.TestCase):
         self.assertFalse(store.open_reads)
 
     def test_glm54_running_chunk_keeps_resident_prefix_but_resume_checks_tracked_pages(self):
-        worker, store, _, _, _ = self.make_hybrid(glm54_window=True)
+        worker, store, _, _, _ = self.make_hybrid(dependent_window=True)
         request = self.save_prefix(worker, last_chunk=False)
         request.save_start_token = request.computed_prefix_tokens = 64
         request.block_ids_by_group[2] = [0, 0, 0, 4]
@@ -657,12 +657,12 @@ class TestMooncakeHybrid(unittest.TestCase):
         # its old destinations cannot be used for the restored pages.
         request.computed_prefix_tokens = 0
         request.block_ids_by_group[2][-1] = 0
-        with self.assertRaisesRegex(RuntimeError, "Missing GLM-5.4 window destination"):
+        with self.assertRaisesRegex(RuntimeError, "Missing dependent window destination"):
             worker._data_plane.prepare_sessions([request])
         self.assertFalse(store.open_reads)
 
-    def test_glm54_window_get_start_failure_rolls_back_other_requests_puts(self):
-        worker, store, _, jobs, errors = self.make_hybrid(glm54_window=True)
+    def test_dependent_window_get_start_failure_rolls_back_other_requests_puts(self):
+        worker, store, _, jobs, errors = self.make_hybrid(dependent_window=True)
         request = self.save_prefix(worker)
         request.can_save = False
         request.load_spec = LoadSpec(0, 64, can_load=True)

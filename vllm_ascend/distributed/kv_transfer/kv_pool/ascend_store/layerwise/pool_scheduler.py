@@ -18,6 +18,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import BatchResultShapeError
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
+    get_dependent_window_group_ids,
     get_sharded_mamba_group_ids,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.dspark_prefix_cache import DSparkPrefixKeys
@@ -74,15 +75,10 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         self.layerwise_offload = self.use_layerwise and get_layerwise_reuse_backing_bytes(kv_cache_config) is not None
         self._prefetched_external_hit: tuple[Request, StoreLookupResult | None] | None = None
         self.block_key_hybrid = self.use_block_key_layerwise and self.use_hybrid
-        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_layerwise import (
-            glm54_window_groups,
-        )
-
-        self._use_resident_glm54_prefix = (
+        self._use_resident_window_prefix = (
             self.block_key_hybrid
             and not self.layerwise_offload
-            and vllm_config.kv_transfer_config.kv_role == "kv_producer"
-            and bool(glm54_window_groups(kv_cache_config))
+            and bool(get_dependent_window_group_ids(kv_cache_config, vllm_config.kv_transfer_config))
         )
         self.layerwise_keys = (
             self.layerwise_backend.bind_layerwise_keys(
@@ -404,8 +400,8 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         num_computed_tokens: int,
     ) -> int:
         if self.block_key_hybrid:
-            # Only the suffix beyond the local GLM prefix needs pool objects.
-            local_tokens = num_computed_tokens if self._use_resident_glm54_prefix else 0
+            # Only the suffix beyond the local resident prefix needs pool objects.
+            local_tokens = num_computed_tokens if self._use_resident_window_prefix else 0
             return self._lookup_layerwise_with_coordinator(request, token_len, local_tokens)
         return self._lookup_block_key_contiguous(request, token_len, num_computed_tokens)
 

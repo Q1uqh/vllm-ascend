@@ -8,6 +8,8 @@ import pytest
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 
 # isort: split
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
+
 from tests.ut.distributed.ascend_store.test_pool_worker import make_worker
 from tests.ut.models.test_glm54_cache_config import make_builder, make_config, make_layer_configs, make_specs
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import (
@@ -15,7 +17,9 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_
     validate_stacked_cp_topology,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend import MooncakeBackend
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_layerwise import supports_glm54_cp
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_layerwise import (
+    supports_mixed_dcp_layout,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_scheduler import LayerwiseKVPoolScheduler
 
 
@@ -43,19 +47,51 @@ def test_dcp_sharded_groups_exclude_replicas_and_pcp_shards():
     assert get_dcp_sharded_group_ids(groups, {0, 2}) == set()
 
 
+def test_mixed_dcp_requires_complete_window_dependencies():
+    owner = NS(
+        manager_cls=FullAttentionManager,
+        layer_names=["main"],
+        source_layers={"w1": "main", "w2": "main"},
+        block_size=128,
+        dcp_sharded=True,
+    )
+    windows = [
+        NS(manager_cls=SlidingWindowManager, layer_names=[name], block_size=128, dcp_sharded=False)
+        for name in ("w1", "w2")
+    ]
+    plan = NS(kv_cache_groups=[windows[0], owner, windows[1]])
+    config = NS(
+        parallel_config=NS(
+            tensor_parallel_size=1,
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=8,
+            decode_context_parallel_size=8,
+        ),
+        kv_transfer_config=NS(kv_role="kv_producer", kv_connector_extra_config={}),
+    )
+    sizes = [128, 1024, 128]
+    assert supports_mixed_dcp_layout(config, plan, sizes)
+    windows[0].dcp_sharded = True
+    assert not supports_mixed_dcp_layout(config, plan, [1024, 1024, 128])
+    windows[0].dcp_sharded = False
+    for sources in ({}, {"w1": "main"}, {"w1": "main", "w2": "missing"}):
+        owner.source_layers = sources
+        assert not supports_mixed_dcp_layout(config, plan, sizes)
+
+
 def test_glm54_mixed_cp_is_limited_to_native_prefill():
     plan = _glm54_indexer_plan(8)
     parallel = NS(tensor_parallel_size=1, pipeline_parallel_size=1,
                   prefill_context_parallel_size=8, decode_context_parallel_size=8)
     transfer = NS(kv_role="kv_producer", kv_connector_extra_config={})
     config = NS(parallel_config=parallel, kv_transfer_config=transfer)
-    assert supports_glm54_cp(config, plan, [1024, 128])
-    assert not supports_glm54_cp(config, plan, [1024, 1024])
+    assert supports_mixed_dcp_layout(config, plan, [1024, 128])
+    assert not supports_mixed_dcp_layout(config, plan, [1024, 1024])
     transfer.kv_role = "kv_consumer"
-    assert not supports_glm54_cp(config, plan, [1024, 128])
+    assert not supports_mixed_dcp_layout(config, plan, [1024, 128])
     transfer.kv_role = "kv_producer"
     transfer.kv_connector_extra_config["layerwise_num_shared_buffers"] = 2
-    assert not supports_glm54_cp(config, plan, [1024, 128])
+    assert not supports_mixed_dcp_layout(config, plan, [1024, 128])
 
 
 @pytest.mark.parametrize("pcp_size,dcp_size", [(1, 1), (8, 1), (8, 8)])

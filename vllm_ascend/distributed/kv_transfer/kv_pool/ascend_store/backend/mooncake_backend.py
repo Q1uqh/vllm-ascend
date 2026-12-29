@@ -335,11 +335,11 @@ class MooncakeBackend(Backend):
         stacked_cp = pcp_size > 1 and dcp_size > 1
         if dcp_size > 1 and (getattr(vllm_config, "additional_config", None) or {}).get("enable_kvpp", False):
             raise ValueError("Mooncake layerwise DCP does not support enable_kvpp layer-sharded caches")
-        glm54_cp = stacked_cp and use_hybrid and mooncake_layerwise.supports_glm54_cp(
+        mixed_dcp = stacked_cp and use_hybrid and mooncake_layerwise.supports_mixed_dcp_layout(
             vllm_config, kv_cache_config, grouped_block_size
         )
         if dcp_size > 1:
-            if not glm54_cp:
+            if not mixed_dcp:
                 mooncake_layerwise.validate_dcp_groups(kv_cache_config)
             model_config = getattr(vllm_config, "model_config", None)
             tp_size = parallel.tensor_parallel_size
@@ -406,7 +406,7 @@ class MooncakeBackend(Backend):
                 dcp_size,
                 dcp_sharded_group_ids=(
                     get_dcp_sharded_group_ids(kv_cache_config.kv_cache_groups, pcp_sharded_group_ids)
-                    if glm54_cp
+                    if mixed_dcp
                     else None
                 ),
                 owner_stages=owner_stages,

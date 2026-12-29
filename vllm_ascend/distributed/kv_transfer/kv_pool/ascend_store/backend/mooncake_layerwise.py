@@ -18,6 +18,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 
 from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import layerwise_cp_layout_digest
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import get_dependent_window_group_ids
 
 
 def make_block_key(
@@ -141,31 +142,23 @@ def validate_pp_groups(
         )
 
 
-def glm54_window_groups(config: KVCacheConfig) -> frozenset[int]:
-    groups = getattr(config, "kv_cache_groups", ())
-    if not groups or not getattr(groups[0], "source_layers", None):
-        return frozenset()
-    from vllm_ascend.models.glm54.cache_config import Glm54CacheGroup
-
-    if not isinstance(groups[0], Glm54CacheGroup):
-        return frozenset()
-    return frozenset(i for i, group in enumerate(groups) if issubclass(group.manager_cls, SlidingWindowManager))
-
-
-def supports_glm54_cp(config: Any, plan: KVCacheConfig, sizes: list[int]) -> bool:
+def supports_mixed_dcp_layout(config: Any, plan: KVCacheConfig, sizes: list[int]) -> bool:
     parallel = config.parallel_config
-    transfer = getattr(config, "kv_transfer_config", None)
     dcp = parallel.decode_context_parallel_size
     groups = plan.kv_cache_groups
-    return (
+    if not (
         parallel.tensor_parallel_size == parallel.pipeline_parallel_size == 1
         and parallel.prefill_context_parallel_size == dcp > 1
-        and getattr(transfer, "kv_role", None) == "kv_producer"
-        and transfer.kv_connector_extra_config.get("layerwise_num_shared_buffers") is None
         and len(groups) == len(sizes) >= 2
-        and glm54_window_groups(plan) == set(range(1, len(groups)))
-        and all(group.dcp_sharded == (i == 0) for i, group in enumerate(groups))
-        and list(sizes) == [sizes[1] * dcp] + [sizes[1]] * (len(groups) - 1)
+    ):
+        return False
+    windows = get_dependent_window_group_ids(plan, getattr(config, "kv_transfer_config", None))
+    if not windows:
+        return False
+    return all(
+        group.dcp_sharded == (index not in windows)
+        and sizes[index] == group.block_size * (dcp if group.dcp_sharded else 1)
+        for index, group in enumerate(groups)
     )
 
 
