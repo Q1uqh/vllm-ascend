@@ -15,7 +15,7 @@ from tests.ut.models.test_glm54_cache_config import make_builder, make_config, m
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import get_dcp_sharded_group_ids
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend import MooncakeBackend
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_layerwise import (
-    supports_mixed_dcp_layout,
+    validate_dcp_groups,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_scheduler import LayerwiseKVPoolScheduler
 
@@ -48,42 +48,34 @@ def test_mixed_dcp_uses_group_properties_without_layer_bindings():
         group(FullAttentionManager, True),
     ]
     plan = NS(kv_cache_groups=groups)
-    config = NS(
-        parallel_config=NS(
-            tensor_parallel_size=1,
-            pipeline_parallel_size=1,
-            prefill_context_parallel_size=8,
-            decode_context_parallel_size=8,
-        ),
-        kv_transfer_config=NS(kv_role="kv_producer", kv_connector_extra_config={}),
-    )
     sizes = [128, 1024, 128, 1024]
-    assert supports_mixed_dcp_layout(config, plan, sizes)
+    validate_dcp_groups(plan, sizes, allow_replicated_windows=True)
     groups[0].dcp_sharded = True
-    assert not supports_mixed_dcp_layout(config, plan, [1024, 1024, 128, 1024])
+    with pytest.raises(ValueError, match="replicated windows"):
+        validate_dcp_groups(plan, [1024, 1024, 128, 1024], allow_replicated_windows=True)
     groups[0].dcp_sharded = False
-    groups[1].block_size = 64
-    assert supports_mixed_dcp_layout(config, plan, [128, 512, 128, 1024])
     groups[1].block_size = 72
-    assert not supports_mixed_dcp_layout(config, plan, [128, 576, 128, 1024])
-    groups[1].block_size = 128
+    with pytest.raises(ValueError, match="multiple"):
+        validate_dcp_groups(plan, [128, 576, 128, 1024], allow_replicated_windows=True)
     groups[1].prefix_cacheable = False
-    assert not supports_mixed_dcp_layout(config, plan, sizes)
+    groups[1].dcp_sharded = False
+    validate_dcp_groups(plan, [128, 72, 128, 1024], allow_replicated_windows=True)
 
 
-def test_glm54_mixed_cp_is_limited_to_native_prefill():
-    plan = _glm54_indexer_plan(8)
-    parallel = NS(tensor_parallel_size=1, pipeline_parallel_size=1,
-                  prefill_context_parallel_size=8, decode_context_parallel_size=8)
-    transfer = NS(kv_role="kv_producer", kv_connector_extra_config={})
-    config = NS(parallel_config=parallel, kv_transfer_config=transfer)
-    assert supports_mixed_dcp_layout(config, plan, [1024, 128])
-    assert not supports_mixed_dcp_layout(config, plan, [1024, 1024])
-    transfer.kv_role = "kv_consumer"
-    assert not supports_mixed_dcp_layout(config, plan, [1024, 128])
-    transfer.kv_role = "kv_producer"
-    transfer.kv_connector_extra_config["layerwise_num_shared_buffers"] = 2
-    assert not supports_mixed_dcp_layout(config, plan, [1024, 128])
+@pytest.mark.parametrize("role,buffers", [("kv_consumer", None), ("kv_producer", 2)])
+def test_glm54_mixed_cp_is_limited_to_native_prefill(role, buffers):
+    config = make_config()
+    config.parallel_config.prefill_context_parallel_size = 8
+    config.parallel_config.decode_context_parallel_size = 8
+    config.kv_transfer_config = NS(kv_role=role, kv_connector_extra_config={"layerwise_num_shared_buffers": buffers})
+    with pytest.raises(ValueError, match="replicated windows"):
+        MooncakeBackend.bind_layerwise_keys(
+            vllm_config=config,
+            kv_cache_config=_glm54_indexer_plan(8),
+            model_name="glm54",
+            use_hybrid=True,
+            grouped_block_size=[1024, 128],
+        )
 
 
 @pytest.mark.parametrize("pcp_size,dcp_size", [(1, 1), (8, 1), (8, 8)])

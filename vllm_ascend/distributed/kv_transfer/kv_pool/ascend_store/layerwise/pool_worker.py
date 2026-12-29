@@ -920,21 +920,18 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         )
 
     def _group_tp_replication_factor(self, group_id: int) -> int:
-        # Mixed DCP requires TP=1. One PCP replica reports each shared window key.
-        if (
-            self.use_block_key_layerwise
-            and self.tp_size == 1
-            and self.dcp_size > 1
-            and self._uses_pcp_save_mask(group_id)
-        ):
-            return self.pcp_size
+        if self.use_block_key_layerwise and self.dcp_size > 1 and self._uses_pcp_save_mask(group_id):
+            return self._pcp_writer_count(group_id)
         return super()._group_tp_replication_factor(group_id)
+
+    def _pcp_writer_count(self, group_id: int) -> int:
+        return self.pcp_size * (1 if self.group_uses_align_state[group_id] else self.put_step)
 
     def _layerwise_save_mask(self, keys: Iterable[str], group_id: int = 0) -> list[bool] | None:
         if not self._uses_pcp_save_mask(group_id):
             return None
         tp_replicas = 1 if self.group_uses_align_state[group_id] else self.put_step
-        writer_count = self.pcp_size * tp_replicas
+        writer_count = self._pcp_writer_count(group_id)
         writer_rank = self.pcp_rank * tp_replicas + self.tp_rank % tp_replicas
         # A shared key must stay on the same writer while other ranks advance to the next step.
         return [zlib.crc32(key.encode("utf-8")) % writer_count == writer_rank for key in keys]

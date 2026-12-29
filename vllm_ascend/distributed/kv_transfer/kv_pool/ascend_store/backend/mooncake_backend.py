@@ -334,12 +334,18 @@ class MooncakeBackend(Backend):
         stacked_cp = pcp_size > 1 and dcp_size > 1
         if dcp_size > 1 and (getattr(vllm_config, "additional_config", None) or {}).get("enable_kvpp", False):
             raise ValueError("Mooncake layerwise DCP does not support enable_kvpp layer-sharded caches")
-        mixed_dcp = stacked_cp and use_hybrid and mooncake_layerwise.supports_mixed_dcp_layout(
-            vllm_config, kv_cache_config, grouped_block_size
-        )
         if dcp_size > 1:
-            if not mixed_dcp:
-                mooncake_layerwise.validate_dcp_groups(kv_cache_config)
+            transfer = getattr(vllm_config, "kv_transfer_config", None)
+            mooncake_layerwise.validate_dcp_groups(
+                kv_cache_config,
+                grouped_block_size,
+                allow_replicated_windows=(
+                    stacked_cp
+                    and use_hybrid
+                    and getattr(transfer, "kv_role", None) == "kv_producer"
+                    and transfer.kv_connector_extra_config.get("layerwise_num_shared_buffers") is None
+                ),
+            )
             model_config = getattr(vllm_config, "model_config", None)
             tp_size = parallel.tensor_parallel_size
             if stacked_cp:
@@ -401,7 +407,7 @@ class MooncakeBackend(Backend):
                 )
 
             dcp_groups = None
-            if mixed_dcp:
+            if dcp_size > 1:
                 dcp_groups = get_dcp_sharded_group_ids(kv_cache_config.kv_cache_groups, pcp_sharded_group_ids)
             return LayerwiseKeyBuilder(
                 make_key, pp_size, pcp_size, pcp_sharded_group_ids, dcp_size,
